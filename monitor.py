@@ -237,8 +237,17 @@ def main():
     sync_resp.raise_for_status()
     sync_data = sync_resp.json()
 
+    now_kyiv = datetime.now(KYIV_TZ)
+    synced_stamp = now_kyiv.strftime("%d.%m.%Y %H:%M")
+
     prev_hash = sync_data.get("page_hash", "")
     if prev_hash and prev_hash == page_hash:
+        requests.post(
+            f"{WORKER_URL}/sync",
+            headers=headers,
+            json={"last_synced_at": synced_stamp},
+            timeout=15,
+        ).raise_for_status()
         print(f"Сторінка не змінилася (хеш збігається). Завершено за {time.time() - t0:.1f} с.")
         return
 
@@ -249,7 +258,6 @@ def main():
         print("Не вдалося отримати дані графіків зі сторінки.")
         return
 
-    now_kyiv = datetime.now(KYIV_TZ)
     today_date = now_kyiv.date()
     today_str = today_date.strftime("%d.%m.%Y")
     tomorrow_str = (today_date + timedelta(days=1)).strftime("%d.%m.%Y")
@@ -343,7 +351,12 @@ def main():
     requests.post(
         f"{WORKER_URL}/sync",
         headers=headers,
-        json={"schedules": schedules_for_kv, "last_state": new_state, "page_hash": page_hash},
+        json={
+            "schedules": schedules_for_kv,
+            "last_state": new_state,
+            "page_hash": page_hash,
+            "last_synced_at": synced_stamp,
+        },
         timeout=15,
     ).raise_for_status()
     print(f"Дані успішно синхронізовано за {time.time() - t0:.1f} с.")

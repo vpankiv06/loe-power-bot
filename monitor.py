@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import re
@@ -100,24 +101,29 @@ def scrape_loe_page():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         )
         page = context.new_page()
-        page.goto(LOE_URL, wait_until="networkidle", timeout=60000)
-        page.wait_for_timeout(4000)
+        page.goto(LOE_URL, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(1500)
 
-        page_text = page.inner_text("body")
+        page_text = page.inner_text("body").strip()
+        hasher = hashlib.sha256()
+        hasher.update(page_text.encode("utf-8"))
+
         images = []
         img_elements = page.query_selector_all("img")
         for img in img_elements:
             box = img.bounding_box()
             if box and box["width"] > 350 and box["height"] > 200:
                 png_bytes = img.screenshot()
+                hasher.update(png_bytes)
                 images.append(Image.open(io.BytesIO(png_bytes)))
 
         if not images:
             full_png = page.screenshot(full_page=True)
+            hasher.update(full_png)
             images.append(Image.open(io.BytesIO(full_png)))
 
         browser.close()
-        return page_text, images
+        return page_text, images, hasher.hexdigest()
 
 
 def get_candidate_models(client: genai.Client) -> list[str]:
@@ -128,7 +134,7 @@ def get_candidate_models(client: genai.Client) -> list[str]:
             actions = getattr(m, "supported_actions", []) or []
             if (
                 name.startswith("gemini-")
-                and ("flash" in name or "pro" in name)
+                and "flash" in name
                 and "embedding" not in name
                 and "imagen" not in name
                 and "tts" not in name
@@ -137,8 +143,8 @@ def get_candidate_models(client: genai.Client) -> list[str]:
                 and name not in candidates
             ):
                 candidates.append(name)
-    except Exception as e:
-        print(f"Не вдалося отримати список моделей: {e}")
+    except Exception:
+        pass
     return candidates
 
 
@@ -159,11 +165,10 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     contents.extend(images)
 
     models_to_try = get_candidate_models(client)
-    print(f"Доступні моделі для спроб: {models_to_try}")
     last_error = None
 
     for model_name in models_to_try:
-        retries = 3 if model_name == "gemini-3.8-flash" else 1
+        retries = 2 if model_name == "gemini-3.8-flash" else 1
         for attempt in range(retries):
             try:
                 response = client.models.generate_content(
@@ -180,10 +185,10 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
             except Exception as e:
                 last_error = e
                 err_str = str(e)
-                print(f"Модель {model_name} (спроба {attempt + 1}) помилка: {err_str[:180]}")
+                print(f"Модель {model_name} (спроба {attempt + 1}) помилка: {err_str[:140]}")
                 if "404" in err_str or "NOT_FOUND" in err_str:
                     break
-                time.sleep(5 * (attempt + 1))
+                time.sleep(2)
 
     raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 
@@ -194,8 +199,21 @@ def send_telegram_message(chat_id: str, text: str):
 
 
 def main():
-    print("1. Отримуємо дані з сайту Львівобленерго...")
-    text, images = scrape_loe_page()
+    t0 = time.time()
+    print("1. Швидка перевірка сторінки Львівобленерго...")
+    text, images, page_hash = scrape_loe_page()
+
+    headers = {"Authorization": f"Bearer {SYNC_SECRET}"}
+    sync_resp = requests.get(f"{WORKER_URL}/sync", headers=headers, timeout=15)
+    sync_resp.raise_for_status()
+    sync_data = sync_resp.json()
+
+    prev_hash = sync_data.get("page_hash", "")
+    if prev_hash and prev_hash == page_hash:
+        print(f"Сторінка не змінилася (хеш збігається). Завершено за {time.time() - t0:.1f} с.")
+        return
+
+    print("2. Виявлено зміни на сторінці! Розпізнаємо графіки...")
     analysis = analyze_all_groups(text, images)
 
     if not analysis.has_data or not analysis.groups:
@@ -206,11 +224,6 @@ def main():
     today_date = now_kyiv.date()
     today_str = today_date.strftime("%d.%m.%Y")
     tomorrow_str = (today_date + timedelta(days=1)).strftime("%d.%m.%Y")
-
-    headers = {"Authorization": f"Bearer {SYNC_SECRET}"}
-    sync_resp = requests.get(f"{WORKER_URL}/sync", headers=headers, timeout=15)
-    sync_resp.raise_for_status()
-    sync_data = sync_resp.json()
 
     users = sync_data.get("users", {})
     raw_last_state = sync_data.get("last_state", {})
@@ -301,10 +314,10 @@ def main():
     requests.post(
         f"{WORKER_URL}/sync",
         headers=headers,
-        json={"schedules": schedules_for_kv, "last_state": new_state},
+        json={"schedules": schedules_for_kv, "last_state": new_state, "page_hash": page_hash},
         timeout=15,
     ).raise_for_status()
-    print("Дані успішно синхронізовано з Cloudflare.")
+    print(f"Дані успішно синхронізовано за {time.time() - t0:.1f} с.")
 
 
 if __name__ == "__main__":

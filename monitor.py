@@ -22,7 +22,7 @@ KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
 class DayOutages(BaseModel):
     date: str = Field(description="Дата графіка у форматі ДД.ММ.РРРР, наприклад '28.11.2026'")
-    updated_at: str = Field(description="Час оновлення на сайті для цього графіка, наприклад 'станом на 19:03', або порожній рядок")
+    updated_at: str = Field(description="Час оновлення на сайті для цього графіка, наприклад '19:03' або 'станом на 19:03', або порожній рядок")
     outages: list[str] = Field(description="Список інтервалів відключень у форматі '11:00 – 15:30'. Якщо відключень немає — []")
 
 
@@ -36,17 +36,35 @@ class FullScheduleAnalysis(BaseModel):
     groups: list[GroupSchedule] = Field(description="Список усіх 12 підгруп від 1.1 до 6.2")
 
 
+def parse_interval_bounds(iv: str) -> tuple[int, int, str, str] | None:
+    m = re.match(r"^(\d{1,2}):(\d{2})\s*[–\-—]\s*(\d{1,2}):(\d{2})", iv.strip())
+    if not m:
+        return None
+    sh, sm, eh, em = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if end_min == 0 and start_min > 0:
+        end_min = 1440
+    return start_min, end_min, f"{sh:02d}:{sm:02d}", f"{eh:02d}:{em:02d}"
+
+
+def format_diff_hm(diff_mins: int) -> str:
+    if diff_mins <= 0:
+        return "менше 1 хв"
+    h, m = divmod(diff_mins, 60)
+    if h > 0 and m > 0:
+        return f"{h} год {m} хв"
+    if h > 0:
+        return f"{h} год"
+    return f"{m} хв"
+
+
 def calc_total_outage_duration(outages: list[str]) -> str:
     total_mins = 0
     for iv in outages:
-        m = re.match(r"(\d{1,2}):(\d{2})\s*[–\-—]\s*(\d{1,2}):(\d{2})", iv.strip())
-        if m:
-            start = int(m.group(1)) * 60 + int(m.group(2))
-            end = int(m.group(3)) * 60 + int(m.group(4))
-            if end == 0 and start > 0:
-                end = 1440
-            if end > start:
-                total_mins += end - start
+        bounds = parse_interval_bounds(iv)
+        if bounds and bounds[1] > bounds[0]:
+            total_mins += bounds[1] - bounds[0]
     if total_mins <= 0:
         return ""
     h, mins = divmod(total_mins, 60)
@@ -59,38 +77,111 @@ def calc_total_outage_duration(outages: list[str]) -> str:
 
 def format_intervals_inline(outages: list[str]) -> str:
     if not outages:
-        return "відключень не заплановано"
-    return ", ".join(f"<code>{x}</code>" for x in outages)
+        return "вимкнень не заплановано"
+    return ", ".join(x.strip() for x in outages)
+
+
+def normalize_updated_label(raw_updated: str) -> str:
+    cleaned = raw_updated.strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered.startswith("останнє оновлення графіку"):
+        return f" ({cleaned})"
+    if lowered.startswith("станом на "):
+        cleaned = cleaned[len("станом на "):].strip()
+    return f" (останнє оновлення графіку станом на {cleaned})"
 
 
 def format_day_block(day: DayOutages, label: str = "") -> str:
     prefix = f" ({label})" if label else ""
-    upd = f" <i>({day.updated_at})</i>" if day.updated_at else ""
-    lines = [f"📅 <b>{day.date}{prefix}</b>{upd}"]
+    upd = normalize_updated_label(day.updated_at)
+    lines = [f"📅 {day.date}{prefix}{upd}"]
     if day.outages:
         for interval in day.outages:
-            lines.append(f"  • <code>{interval}</code>")
+            lines.append(f"- {interval.strip()}")
         total_str = calc_total_outage_duration(day.outages)
         if total_str:
-            lines.append(f"  ⏱ <i>Всього без світла: {total_str}</i>")
+            lines.append(f"  ⏱️ Всього без світла: {total_str}")
     else:
-        lines.append("  ✅ Відключень не заплановано")
+        lines.append("  ✅ Вимкнень не заплановано")
     return "\n".join(lines)
 
 
-def format_full_group_message(group: str, days: list[DayOutages], today_str: str, tomorrow_str: str) -> str:
+def format_live_status(group: str, days_map: dict[str, list[str]], now_kyiv: datetime) -> str:
+    today_str = now_kyiv.strftime("%d.%m.%Y")
+    tomorrow_str = (now_kyiv.date() + timedelta(days=1)).strftime("%d.%m.%Y")
+    now_mins = now_kyiv.hour * 60 + now_kyiv.minute
+    time_str = now_kyiv.strftime("%H:%M")
+
+    today_ivs = days_map.get(today_str, [])
+    has_tomorrow = tomorrow_str in days_map
+    tomorrow_ivs = days_map.get(tomorrow_str, [])
+
+    active = None
+    next_today = None
+    for iv in today_ivs:
+        b = parse_interval_bounds(iv)
+        if not b:
+            continue
+        if b[0] <= now_mins < b[1]:
+            active = b
+        elif b[0] > now_mins and next_today is None:
+            next_today = b
+
+    next_tomorrow = None
+    if has_tomorrow:
+        for iv in tomorrow_ivs:
+            b = parse_interval_bounds(iv)
+            if b:
+                next_tomorrow = b
+                break
+
+    lines = [f"🟢 Група {group} (станом на {time_str}):"]
+    if active:
+        lines.append(f"Зараз у групі {group} триває вимкнення ({active[2]} – {active[3]}).")
+        lines.append(f"💡 Орієнтовне увімкнення о {active[3]} (через {format_diff_hm(active[1] - now_mins)}).")
+    else:
+        lines.append(f"Зараз у групі {group} вимкнень немає.")
+        if next_today:
+            lines.append(
+                f"⏭️ Наступне вимкнення: сьогодні {next_today[2]} – {next_today[3]} (через {format_diff_hm(next_today[0] - now_mins)})."
+            )
+        elif has_tomorrow and next_tomorrow:
+            diff = (1440 - now_mins) + next_tomorrow[0]
+            lines.append(
+                f"⏭️ Наступне вимкнення: завтра {next_tomorrow[2]} – {next_tomorrow[3]} (через {format_diff_hm(diff)})."
+            )
+        elif has_tomorrow:
+            lines.append("✅ Сьогодні та завтра вимкнень більше не заплановано.")
+        else:
+            lines.append("✅ Сьогодні вимкнень більше не заплановано (графік на завтра ще не опубліковано).")
+
+    return "\n".join(lines)
+
+
+def format_full_group_message(
+    group: str,
+    days: list[DayOutages],
+    today_str: str,
+    tomorrow_str: str,
+    now_kyiv: datetime,
+) -> str:
     sorted_days = sorted(days, key=lambda d: datetime.strptime(d.date, "%d.%m.%Y"))
-    lines = [f"💡 <b>Графік відключень: група {group}</b>", ""]
-    blocks = []
+    days_map = {d.date: [x.strip() for x in d.outages] for d in sorted_days}
+
+    day_blocks = []
     for d in sorted_days:
         label = ""
         if d.date == today_str:
             label = "сьогодні"
         elif d.date == tomorrow_str:
             label = "завтра"
-        blocks.append(format_day_block(d, label))
-    lines.append("\n\n".join(blocks))
-    return "\n".join(lines)
+        day_blocks.append(format_day_block(d, label))
+
+    sched_part = f"💡 Графік відключень: група {group}\n\n" + "\n\n".join(day_blocks)
+    live_part = format_live_status(group, days_map, now_kyiv)
+    return f"{sched_part}\n\n━━━━━━━━━━━━━━\n\n{live_part}"
 
 
 def _scrape_once() -> tuple[str, list[Image.Image], str]:
@@ -296,8 +387,6 @@ def main():
         if not valid_days:
             continue
 
-        schedules_for_kv[g] = format_full_group_message(g, valid_days, today_str, tomorrow_str)
-
         prev_group_days = last_state.get(g, {})
         curr_group_days = dict(prev_group_days)
         group_events = []
@@ -314,26 +403,29 @@ def main():
 
             if d.date not in prev_group_days:
                 title = (
-                    f"📅 <b>З'явився графік на завтра ({d.date}) — група {g}</b>"
+                    f"📅 З'явився графік на завтра ({d.date}) — група {g}"
                     if d.date == tomorrow_str
-                    else f"📅 <b>Опубліковано графік на {d.date}{day_tag} — група {g}</b>"
+                    else f"📅 Опубліковано графік на {d.date}{day_tag} — група {g}"
                 )
-                upd = f"\n<i>({d.updated_at})</i>" if d.updated_at else ""
+                upd = f"\n({d.updated_at})" if d.updated_at else ""
                 group_events.append(
-                    f"{title}{upd}\n⚡ <b>Відключення:</b> {format_intervals_inline(curr_intervals)}"
+                    f"{title}{upd}\n⚡ Вимкнення: {format_intervals_inline(curr_intervals)}"
                 )
             elif prev_group_days[d.date] != curr_intervals:
                 old_intervals = prev_group_days[d.date]
-                upd = f" <i>({d.updated_at})</i>" if d.updated_at else ""
+                upd = f" ({d.updated_at})" if d.updated_at else ""
                 group_events.append(
-                    f"🔄 <b>Зміна графіка відключень у групі {g} на {d.date}{day_tag}</b>{upd}\n\n"
-                    f"❌ <b>Було:</b> {format_intervals_inline(old_intervals)}\n"
-                    f"✅ <b>Стало:</b> {format_intervals_inline(curr_intervals)}"
+                    f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag}{upd}\n\n"
+                    f"❌ Було: {format_intervals_inline(old_intervals)}\n"
+                    f"✅ Стало: {format_intervals_inline(curr_intervals)}"
                 )
 
         new_state[g] = curr_group_days
+        schedules_for_kv[g] = format_full_group_message(g, valid_days, today_str, tomorrow_str, now_kyiv)
+
         if group_events:
-            notifications_by_group[g] = group_events
+            live_line = format_live_status(g, curr_group_days, now_kyiv)
+            notifications_by_group[g] = [f"{'\n\n━━━━━━━━━━━━━━\n\n'.join(group_events)}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
 
     if notifications_by_group:
         print(f"Є події для груп: {', '.join(notifications_by_group.keys())}")

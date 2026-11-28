@@ -1,5 +1,6 @@
 import io
 import os
+import time
 import requests
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -67,16 +68,28 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     contents: list = [prompt, f"Текст зі сторінки:\n{text[:15000]}"]
     contents.extend(images)
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=FullScheduleAnalysis,
-            temperature=0.1,
-        ),
-    )
-    return FullScheduleAnalysis.model_validate_json(response.text)
+    models_to_try = ["gemini-2.5-flash", "gemini-3.8-flash"]
+    last_error = None
+
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=FullScheduleAnalysis,
+                        temperature=0.1,
+                    ),
+                )
+                return FullScheduleAnalysis.model_validate_json(response.text)
+            except Exception as e:
+                last_error = e
+                print(f"Модель {model_name} (спроба {attempt + 1}) тимчасово недоступна: {e}")
+                time.sleep(3)
+
+    raise RuntimeError(f"Усі моделі Gemini тимчасово перевантажені: {last_error}")
 
 
 def send_telegram_message(chat_id: str, text: str):

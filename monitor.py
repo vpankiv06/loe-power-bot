@@ -136,7 +136,7 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     contents: list = [prompt, f"Текст зі сторінки:\n{text[:15000]}"]
     contents.extend(images)
 
-    models_to_try = ["gemini-2.5-flash", "gemini-3.8-flash"]
+    models_to_try = ["gemini-3.8-flash", "gemini-3.8-flash-lite"]
     last_error = None
 
     for model_name in models_to_try:
@@ -162,7 +162,7 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
 
 def send_telegram_message(chat_id: str, text: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    requests.post(url, json={"chat_id": chatId, "text": text, "parse_mode": "HTML"}, timeout=15)
+    requests.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"}, timeout=15)
 
 
 def main():

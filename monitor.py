@@ -120,6 +120,28 @@ def scrape_loe_page():
         return page_text, images
 
 
+def get_candidate_models(client: genai.Client) -> list[str]:
+    candidates = ["gemini-3.8-flash"]
+    try:
+        for m in client.models.list():
+            name = (m.name or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", []) or []
+            if (
+                name.startswith("gemini-")
+                and ("flash" in name or "pro" in name)
+                and "embedding" not in name
+                and "imagen" not in name
+                and "tts" not in name
+                and "audio" not in name
+                and (not actions or "generateContent" in actions)
+                and name not in candidates
+            ):
+                candidates.append(name)
+    except Exception as e:
+        print(f"Не вдалося отримати список моделей: {e}")
+    return candidates
+
+
 def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
@@ -136,11 +158,13 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     contents: list = [prompt, f"Текст зі сторінки:\n{text[:15000]}"]
     contents.extend(images)
 
-    models_to_try = ["gemini-3.8-flash", "gemini-3.8-flash-lite"]
+    models_to_try = get_candidate_models(client)
+    print(f"Доступні моделі для спроб: {models_to_try}")
     last_error = None
 
     for model_name in models_to_try:
-        for attempt in range(2):
+        retries = 3 if model_name == "gemini-3.8-flash" else 1
+        for attempt in range(retries):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -151,13 +175,17 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
                         temperature=0.1,
                     ),
                 )
+                print(f"Успішно розпізнано через {model_name}")
                 return FullScheduleAnalysis.model_validate_json(response.text)
             except Exception as e:
                 last_error = e
-                print(f"Модель {model_name} (спроба {attempt + 1}) тимчасово недоступна: {e}")
-                time.sleep(3)
+                err_str = str(e)
+                print(f"Модель {model_name} (спроба {attempt + 1}) помилка: {err_str[:180]}")
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break
+                time.sleep(5 * (attempt + 1))
 
-    raise RuntimeError(f"Усі моделі Gemini тимчасово перевантажені: {last_error}")
+    raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 
 
 def send_telegram_message(chat_id: str, text: str):

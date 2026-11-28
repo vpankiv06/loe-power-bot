@@ -93,7 +93,7 @@ def format_full_group_message(group: str, days: list[DayOutages], today_str: str
     return "\n".join(lines)
 
 
-def scrape_loe_page():
+def _scrape_once() -> tuple[str, list[Image.Image], str]:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -101,7 +101,7 @@ def scrape_loe_page():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         )
         page = context.new_page()
-        page.goto(LOE_URL, wait_until="domcontentloaded", timeout=30000)
+        page.goto(LOE_URL, wait_until="domcontentloaded", timeout=35000)
         page.wait_for_timeout(1500)
 
         page_text = page.inner_text("body").strip()
@@ -126,8 +126,21 @@ def scrape_loe_page():
         return page_text, images, hasher.hexdigest()
 
 
+def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            return _scrape_once()
+        except Exception as e:
+            last_err = e
+            print(f"Помилка завантаження сторінки (спроба {attempt}/{retries}): {str(e)[:160]}")
+            if attempt < retries:
+                time.sleep(2)
+    raise RuntimeError(f"Не вдалося завантажити {LOE_URL}: {last_err}")
+
+
 def get_candidate_models(client: genai.Client) -> list[str]:
-    candidates = ["gemini-3.8-flash"]
+    candidates = ["gemini-2.5-flash", "gemini-2.0-flash"]
     try:
         for m in client.models.list():
             name = (m.name or "").replace("models/", "")
@@ -168,7 +181,7 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     last_error = None
 
     for model_name in models_to_try:
-        retries = 2 if model_name == "gemini-3.8-flash" else 1
+        retries = 2 if model_name == "gemini-2.5-flash" else 1
         for attempt in range(retries):
             try:
                 response = client.models.generate_content(
@@ -193,9 +206,25 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 
 
-def send_telegram_message(chat_id: str, text: str):
+def send_telegram_message(chat_id: str, text: str) -> bool:
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    requests.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"}, timeout=15)
+    try:
+        resp = requests.post(
+            url,
+            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"Помилка Telegram для {chat_id}: HTTP {resp.status_code} {resp.text[:160]}")
+            return False
+        data = resp.json()
+        if not data.get("ok"):
+            print(f"Telegram API відхилив повідомлення для {chat_id}: {data}")
+            return False
+        return True
+    except Exception as e:
+        print(f"Виняток при надсиланні в Telegram для {chat_id}: {str(e)[:160]}")
+        return False
 
 
 def main():

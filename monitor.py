@@ -425,7 +425,8 @@ def main():
 
         if group_events:
             live_line = format_live_status(g, curr_group_days, now_kyiv)
-            notifications_by_group[g] = [f"{'\n\n━━━━━━━━━━━━━━\n\n'.join(group_events)}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
+            joined_events = "\n\n━━━━━━━━━━━━━━\n\n".join(group_events)
+            notifications_by_group[g] = [f"{joined_events}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
 
     if notifications_by_group:
         print(f"Є події для груп: {', '.join(notifications_by_group.keys())}")

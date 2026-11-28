@@ -1,6 +1,8 @@
 import io
 import os
 import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import requests
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -13,17 +15,56 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
+
+
+class DayOutages(BaseModel):
+    date: str = Field(description="Дата графіка у форматі ДД.ММ.РРРР, наприклад '28.11.2026'")
+    updated_at: str = Field(description="Час оновлення на сайті для цього графіка, наприклад 'станом на 19:03', або порожній рядок")
+    outages: list[str] = Field(description="Список інтервалів відключень у форматі '11:00 – 14:30'. Якщо відключень немає — []")
 
 
 class GroupSchedule(BaseModel):
     group: str = Field(description="Номер черги: 1.1, 1.2, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2")
-    fingerprint: str = Field(description="Короткий технічний зліпок графіка: дата + точні інтервали годин відключень")
-    message: str = Field(description="Готове повідомлення українською мовою з HTML-розміткою (<b>, <i>) для відправки в Telegram")
+    days: list[DayOutages] = Field(description="Усі дні, які є на сторінці для цієї черги (сьогодні та, якщо вже опубліковано, завтра)")
 
 
 class FullScheduleAnalysis(BaseModel):
     has_data: bool = Field(description="True, якщо вдалося знайти графіки відключень на сторінці")
     groups: list[GroupSchedule] = Field(description="Список усіх 12 підгруп від 1.1 до 6.2")
+
+
+def format_intervals_inline(outages: list[str]) -> str:
+    if not outages:
+        return "відключень не заплановано"
+    return ", ".join(f"<code>{x}</code>" for x in outages)
+
+
+def format_day_block(day: DayOutages, label: str = "") -> str:
+    prefix = f" ({label})" if label else ""
+    upd = f" <i>({day.updated_at})</i>" if day.updated_at else ""
+    lines = [f"📅 <b>{day.date}{prefix}</b>{upd}"]
+    if day.outages:
+        for interval in day.outages:
+            lines.append(f"  • <code>{interval}</code>")
+    else:
+        lines.append("  ✅ Відключень не заплановано")
+    return "\n".join(lines)
+
+
+def format_full_group_message(group: str, days: list[DayOutages], today_str: str, tomorrow_str: str) -> str:
+    sorted_days = sorted(days, key=lambda d: datetime.strptime(d.date, "%d.%m.%Y"))
+    lines = [f"💡 <b>Графік відключень: група {group}</b>", ""]
+    blocks = []
+    for d in sorted_days:
+        label = ""
+        if d.date == today_str:
+            label = "сьогодні"
+        elif d.date == tomorrow_str:
+            label = "завтра"
+        blocks.append(format_day_block(d, label))
+    lines.append("\n\n".join(blocks))
+    return "\n".join(lines)
 
 
 def scrape_loe_page():
@@ -58,12 +99,14 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
         "Ти — парсер графіків погодинних відключень електроенергії Львівобленерго (poweron.loe.lviv.ua). "
-        "Проаналізуй текст зі сторінки та всі зображення графіків (таблиці черг). "
-        "Витягни актуальний графік відключень окремо для кожної з 12 підгруп: 1.1, 1.2, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2. "
-        "Правила: 1) Врахуй усі дні на сторінці та час оновлення інформації. "
-        "2) Поле fingerprint має містити лише сухі факти (дату оновлення та точні години відключень). "
-        "3) Поле message має бути зрозумілим повідомленням українською мовою з HTML-розміткою (<b>, <code>), "
-        "де вказано номер групи, час оновлення на сайті та чіткі години відключень."
+        "На сторінці може бути один графік (на сьогодні) або два графіки одночасно (на сьогодні та на завтра). "
+        "Проаналізуй увесь текст зі сторінки та всі зображення графіків. "
+        "Для кожної з 12 підгруп (1.1, 1.2, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2) "
+        "витягни окремий запис у список `days` для КОЖНОЇ дати, представленої на сторінці. "
+        "Правила: "
+        "1) Дата `date` суворо у форматі ДД.ММ.РРРР (наприклад, '28.11.2026'). "
+        "2) У `updated_at` запиши час оновлення саме цього графіка (наприклад, 'станом на 19:03'). "
+        "3) У `outages` запиши часові інтервали відключень у форматі 'ГГ:ХХ – ГГ:ХХ', відсортовані за часом."
     )
     contents: list = [prompt, f"Текст зі сторінки:\n{text[:15000]}"]
     contents.extend(images)
@@ -106,37 +149,104 @@ def main():
         print("Не вдалося отримати дані графіків зі сторінки.")
         return
 
+    now_kyiv = datetime.now(KYIV_TZ)
+    today_date = now_kyiv.date()
+    today_str = today_date.strftime("%d.%m.%Y")
+    tomorrow_str = (today_date + timedelta(days=1)).strftime("%d.%m.%Y")
+
     headers = {"Authorization": f"Bearer {SYNC_SECRET}"}
     sync_resp = requests.get(f"{WORKER_URL}/sync", headers=headers, timeout=15)
     sync_resp.raise_for_status()
     sync_data = sync_resp.json()
 
     users = sync_data.get("users", {})
-    last_state = sync_data.get("last_state", {})
+    raw_last_state = sync_data.get("last_state", {})
 
-    current_groups_map = {item.group: item for item in analysis.groups}
-    schedules_for_kv = {g: item.message for g, item in current_groups_map.items()}
-    new_state = {}
-    changed_groups = []
+    # Нормалізуємо попередній стан (підтримка переходу зі старого формату рядків)
+    last_state: dict[str, dict[str, list[str]]] = {}
+    for g, val in raw_last_state.items():
+        if isinstance(val, dict):
+            cleaned = {}
+            for d_str, intervals in val.items():
+                try:
+                    if datetime.strptime(d_str, "%d.%m.%Y").date() >= today_date:
+                        cleaned[d_str] = intervals
+                except ValueError:
+                    pass
+            last_state[g] = cleaned
+        else:
+            last_state[g] = {}
 
-    for group_id, item in current_groups_map.items():
-        new_state[group_id] = item.fingerprint
-        if last_state.get(group_id) != item.fingerprint:
-            changed_groups.append(group_id)
+    schedules_for_kv: dict[str, str] = {}
+    new_state: dict[str, dict[str, list[str]]] = {}
+    notifications_by_group: dict[str, list[str]] = {}
 
-    if changed_groups:
-        print(f"Оновилися групи: {', '.join(changed_groups)}")
+    for item in analysis.groups:
+        g = item.group
+        valid_days = []
+        for d in item.days:
+            try:
+                if datetime.strptime(d.date, "%d.%m.%Y").date() >= today_date:
+                    valid_days.append(d)
+            except ValueError:
+                continue
+
+        if not valid_days:
+            continue
+
+        schedules_for_kv[g] = format_full_group_message(g, valid_days, today_str, tomorrow_str)
+
+        prev_group_days = last_state.get(g, {})
+        curr_group_days = dict(prev_group_days)
+        group_events = []
+
+        for d in sorted(valid_days, key=lambda x: datetime.strptime(x.date, "%d.%m.%Y")):
+            curr_intervals = [x.strip() for x in d.outages]
+            curr_group_days[d.date] = curr_intervals
+
+            day_tag = ""
+            if d.date == today_str:
+                day_tag = " (сьогодні)"
+            elif d.date == tomorrow_str:
+                day_tag = " (завтра)"
+
+            if d.date not in prev_group_days:
+                # З'явився новий графік (наприклад, на завтра ввечері)
+                title = (
+                    f"📅 <b>З'явився графік на завтра ({d.date}) — група {g}</b>"
+                    if d.date == tomorrow_str
+                    else f"📅 <b>Опубліковано графік на {d.date}{day_tag} — група {g}</b>"
+                )
+                upd = f"\n<i>({d.updated_at})</i>" if d.updated_at else ""
+                group_events.append(
+                    f"{title}{upd}\n⚡ <b>Відключення:</b> {format_intervals_inline(curr_intervals)}"
+                )
+            elif prev_group_days[d.date] != curr_intervals:
+                # Змінився графік на вже відомий день
+                old_intervals = prev_group_days[d.date]
+                upd = f" <i>({d.updated_at})</i>" if d.updated_at else ""
+                group_events.append(
+                    f"🔄 <b>Зміна графіка відключень у групі {g} на {d.date}{day_tag}</b>{upd}\n\n"
+                    f"❌ <b>Було:</b> {format_intervals_inline(old_intervals)}\n"
+                    f"✅ <b>Стало:</b> {format_intervals_inline(curr_intervals)}"
+                )
+
+        new_state[g] = curr_group_days
+        if group_events:
+            notifications_by_group[g] = group_events
+
+    if notifications_by_group:
+        print(f"Є події для груп: {', '.join(notifications_by_group.keys())}")
         for chat_id, u_info in users.items():
             subscribed = u_info.get("groups", [])
-            to_notify = [g for g in subscribed if g in changed_groups]
-            if to_notify:
-                header = "⚡ <b>Оновлення графіка відключень!</b>\n\n"
-                body = "\n\n━━━━━━━━━━━━━━\n\n".join(
-                    current_groups_map[g].message for g in to_notify
-                )
-                send_telegram_message(chat_id, header + body)
+            user_messages = []
+            for g in subscribed:
+                if g in notifications_by_group:
+                    user_messages.extend(notifications_by_group[g])
+            if user_messages:
+                send_telegram_message(chat_id, "\n\n━━━━━━━━━━━━━━\n\n".join(user_messages))
     else:
-        print("Змін у графіках немає.")
+        print("Нових графіків або змін немає.")
 
     requests.post(
         f"{WORKER_URL}/sync",

@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -21,17 +22,38 @@ KYIV_TZ = ZoneInfo("Europe/Kyiv")
 class DayOutages(BaseModel):
     date: str = Field(description="Дата графіка у форматі ДД.ММ.РРРР, наприклад '28.11.2026'")
     updated_at: str = Field(description="Час оновлення на сайті для цього графіка, наприклад 'станом на 19:03', або порожній рядок")
-    outages: list[str] = Field(description="Список інтервалів відключень у форматі '11:00 – 14:30'. Якщо відключень немає — []")
+    outages: list[str] = Field(description="Список інтервалів відключень у форматі '11:00 – 15:30'. Якщо відключень немає — []")
 
 
 class GroupSchedule(BaseModel):
     group: str = Field(description="Номер черги: 1.1, 1.2, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2")
-    days: list[DayOutages] = Field(description="Усі дні, які є на сторінці для цієї черги (сьогодні та, якщо вже опубліковано, завтра)")
+    days: list[DayOutages] = Field(description="Усі дні на сторінці для цієї черги (сьогодні та, якщо вже опубліковано, завтра)")
 
 
 class FullScheduleAnalysis(BaseModel):
     has_data: bool = Field(description="True, якщо вдалося знайти графіки відключень на сторінці")
     groups: list[GroupSchedule] = Field(description="Список усіх 12 підгруп від 1.1 до 6.2")
+
+
+def calc_total_outage_duration(outages: list[str]) -> str:
+    total_mins = 0
+    for iv in outages:
+        m = re.match(r"(\d{1,2}):(\d{2})\s*[–\-—]\s*(\d{1,2}):(\d{2})", iv.strip())
+        if m:
+            start = int(m.group(1)) * 60 + int(m.group(2))
+            end = int(m.group(3)) * 60 + int(m.group(4))
+            if end == 0 and start > 0:
+                end = 1440
+            if end > start:
+                total_mins += end - start
+    if total_mins <= 0:
+        return ""
+    h, mins = divmod(total_mins, 60)
+    if h > 0 and mins > 0:
+        return f"{h} год {mins} хв"
+    if h > 0:
+        return f"{h} год"
+    return f"{mins} хв"
 
 
 def format_intervals_inline(outages: list[str]) -> str:
@@ -47,6 +69,9 @@ def format_day_block(day: DayOutages, label: str = "") -> str:
     if day.outages:
         for interval in day.outages:
             lines.append(f"  • <code>{interval}</code>")
+        total_str = calc_total_outage_duration(day.outages)
+        if total_str:
+            lines.append(f"  ⏱ <i>Всього без світла: {total_str}</i>")
     else:
         lines.append("  ✅ Відключень не заплановано")
     return "\n".join(lines)
@@ -137,7 +162,7 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
 
 def send_telegram_message(chat_id: str, text: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    requests.post(url, json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"}, timeout=15)
+    requests.post(url, json={"chat_id": chatId, "text": text, "parse_mode": "HTML"}, timeout=15)
 
 
 def main():
@@ -162,7 +187,6 @@ def main():
     users = sync_data.get("users", {})
     raw_last_state = sync_data.get("last_state", {})
 
-    # Нормалізуємо попередній стан (підтримка переходу зі старого формату рядків)
     last_state: dict[str, dict[str, list[str]]] = {}
     for g, val in raw_last_state.items():
         if isinstance(val, dict):
@@ -211,7 +235,6 @@ def main():
                 day_tag = " (завтра)"
 
             if d.date not in prev_group_days:
-                # З'явився новий графік (наприклад, на завтра ввечері)
                 title = (
                     f"📅 <b>З'явився графік на завтра ({d.date}) — група {g}</b>"
                     if d.date == tomorrow_str
@@ -222,7 +245,6 @@ def main():
                     f"{title}{upd}\n⚡ <b>Відключення:</b> {format_intervals_inline(curr_intervals)}"
                 )
             elif prev_group_days[d.date] != curr_intervals:
-                # Змінився графік на вже відомий день
                 old_intervals = prev_group_days[d.date]
                 upd = f" <i>({d.updated_at})</i>" if d.updated_at else ""
                 group_events.append(

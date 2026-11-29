@@ -12,6 +12,8 @@ from playwright.sync_api import sync_playwright
 from google import genai
 from google.genai import types
 
+from crop_loe import crop_group_card
+
 LOE_URL = "https://poweron.loe.lviv.ua/"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -178,7 +180,7 @@ def format_full_group_message(
     return f"💡 Графік відключень: група {group}\n\n{joined_days}"
 
 
-def _scrape_once() -> tuple[str, list[Image.Image], str]:
+def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -194,13 +196,23 @@ def _scrape_once() -> tuple[str, list[Image.Image], str]:
         hasher.update(page_text.encode("utf-8"))
 
         images = []
+        raw_gpv_bytes_list: list[bytes] = []
         img_elements = page.query_selector_all("img")
         for img in img_elements:
+            src = (img.get_attribute("src") or "").strip()
             box = img.bounding_box()
             if box and box["width"] > 350 and box["height"] > 200:
                 png_bytes = img.screenshot()
                 hasher.update(png_bytes)
                 images.append(Image.open(io.BytesIO(png_bytes)))
+
+            if "_GPV" in src or "api.loe.lviv.ua/media/" in src:
+                try:
+                    r = requests.get(src, timeout=20)
+                    if r.ok and r.content:
+                        raw_gpv_bytes_list.append(r.content)
+                except Exception as e:
+                    print(f"Не вдалося викачати GPV зображення {src}: {str(e)[:120]}")
 
         if not images:
             full_png = page.screenshot(full_page=True)
@@ -208,10 +220,10 @@ def _scrape_once() -> tuple[str, list[Image.Image], str]:
             images.append(Image.open(io.BytesIO(full_png)))
 
         browser.close()
-        return page_text, images, hasher.hexdigest()
+        return page_text, images, hasher.hexdigest(), raw_gpv_bytes_list
 
 
-def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
+def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str, list[bytes]]:
     last_err = None
     for attempt in range(1, retries + 1):
         try:
@@ -312,10 +324,57 @@ def send_telegram_message(chat_id: str, text: str) -> bool:
         return False
 
 
+def send_telegram_photo_card(
+    chat_id: str,
+    group: str,
+    raw_gpv_bytes: bytes,
+    caption: str = "",
+    cached_file_id: str | None = None,
+) -> str | None:
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+    try:
+        if cached_file_id:
+            payload = {"chat_id": str(chat_id), "photo": cached_file_id}
+            if caption:
+                payload["caption"] = caption[:1024]
+                payload["parse_mode"] = "HTML"
+            resp = requests.post(url, data=payload, timeout=20)
+            if resp.ok and resp.json().get("ok"):
+                return cached_file_id
+
+        card_png = crop_group_card(raw_gpv_bytes, group, with_header=True)
+        data = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption[:1024]
+            data["parse_mode"] = "HTML"
+
+        resp = requests.post(
+            url,
+            data=data,
+            files={"photo": (f"group_{group.replace('.', '_')}.png", card_png, "image/png")},
+            timeout=30,
+        )
+        if not resp.ok:
+            print(f"Помилка sendPhoto для {chat_id} (група {group}): HTTP {resp.status_code} {resp.text[:160]}")
+            return cached_file_id
+
+        res = resp.json()
+        if not res.get("ok"):
+            print(f"Telegram API відхилив фото для {chat_id}: {res}")
+            return cached_file_id
+
+        photos = res.get("result", {}).get("photo", [])
+        return photos[-1].get("file_id") if photos else cached_file_id
+    except Exception as e:
+        print(f"Виняток при надсиланні фото для {chat_id} (група {group}): {str(e)[:160]}")
+        return cached_file_id
+
+
 def main():
     t0 = time.time()
     print("1. Швидка перевірка сторінки Львівобленерго...")
-    text, images, page_hash = scrape_loe_page()
+    text, images, page_hash, raw_gpv_bytes_list = scrape_loe_page()
+    primary_gpv_bytes = raw_gpv_bytes_list[0] if raw_gpv_bytes_list else None
 
     headers = {"Authorization": f"Bearer {SYNC_SECRET}"}
     sync_resp = requests.get(f"{WORKER_URL}/sync", headers=headers, timeout=15)
@@ -424,17 +483,34 @@ def main():
             joined_events = "\n\n━━━━━━━━━━━━━━\n\n".join(group_events)
             notifications_by_group[g] = [f"{joined_events}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
 
+    session_file_ids: dict[str, str] = {}
+
     if notifications_by_group:
         print(f"Є події для груп: {', '.join(notifications_by_group.keys())}")
         for chat_id, u_info in users.items():
             subscribed = u_info.get("groups", [])
             user_messages = []
+            changed_groups_for_user = []
             for g in subscribed:
                 if g in notifications_by_group:
                     user_messages.extend(notifications_by_group[g])
+                    changed_groups_for_user.append(g)
+
             if user_messages:
                 joined_user_msgs = "\n\n━━━━━━━━━━━━━━\n\n".join(user_messages)
                 send_telegram_message(chat_id, joined_user_msgs)
+
+                if primary_gpv_bytes:
+                    for g in changed_groups_for_user:
+                        fid = send_telegram_photo_card(
+                            chat_id=chat_id,
+                            group=g,
+                            raw_gpv_bytes=primary_gpv_bytes,
+                            caption=f"🖼️ Картка графіка: група {g} ({synced_stamp})",
+                            cached_file_id=session_file_ids.get(g),
+                        )
+                        if fid:
+                            session_file_ids[g] = fid
     else:
         print("Нових графіків або змін немає.")
 

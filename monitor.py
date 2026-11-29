@@ -499,30 +499,21 @@ def main():
         print(f"Є події для груп: {', '.join(notifications_by_group.keys())}")
         for chat_id, u_info in users.items():
             subscribed = u_info.get("groups", [])
-            user_messages = []
-            changed_groups_for_user = []
-            for g in subscribed:
-                if g in notifications_by_group:
-                    user_messages.extend(notifications_by_group[g])
-                    changed_groups_for_user.append(g)
+            changed_groups_for_user = [g for g in subscribed if g in notifications_by_group]
 
-            if user_messages:
-                joined_user_msgs = "\n\n━━━━━━━━━━━━━━\n\n".join(user_messages)
-                send_telegram_message(chat_id, joined_user_msgs)
-
-                if primary_gpv_bytes:
-                    for g in changed_groups_for_user:
-                        group_date = card_date_by_group.get(g, today_str)
-                        fid = send_telegram_photo_card(
-                            chat_id=chat_id,
-                            group=g,
-                            raw_gpv_bytes=primary_gpv_bytes,
-                            caption=f"🖼️ Картка графіка: група {g} ({synced_stamp})",
-                            date_label=group_date,
-                            cached_file_id=session_file_ids.get(g),
-                        )
-                        if fid:
-                            session_file_ids[g] = fid
+            if changed_groups_for_user and primary_gpv_bytes:
+                for g in changed_groups_for_user:
+                    group_date = card_date_by_group.get(g, today_str)
+                    fid = send_telegram_photo_card(
+                        chat_id=chat_id,
+                        group=g,
+                        raw_gpv_bytes=primary_gpv_bytes,
+                        caption=f"🖼️ Група {g} · дата {group_date} ({synced_stamp})",
+                        date_label=group_date,
+                        cached_file_id=session_file_ids.get(g),
+                    )
+                    if fid:
+                        session_file_ids[g] = fid
     else:
         print("Нових графіків або змін немає.")
 

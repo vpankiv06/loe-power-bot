@@ -380,7 +380,6 @@ def main():
     t0 = time.time()
     print("1. Швидка перевірка сторінки Львівобленерго...")
     text, images, page_hash, raw_gpv_bytes_list = scrape_loe_page()
-    primary_gpv_bytes = raw_gpv_bytes_list[0] if raw_gpv_bytes_list else None
 
     headers = {"Authorization": f"Bearer {SYNC_SECRET}"}
     sync_resp = requests.get(f"{WORKER_URL}/sync", headers=headers, timeout=15)
@@ -501,19 +500,22 @@ def main():
             subscribed = u_info.get("groups", [])
             changed_groups_for_user = [g for g in subscribed if g in notifications_by_group]
 
-            if changed_groups_for_user and primary_gpv_bytes:
+            if changed_groups_for_user and raw_gpv_bytes_list:
                 for g in changed_groups_for_user:
                     group_date = card_date_by_group.get(g, today_str)
+                    use_tomorrow_img = group_date == tomorrow_str and len(raw_gpv_bytes_list) > 1
+                    target_gpv_bytes = raw_gpv_bytes_list[-1] if use_tomorrow_img else raw_gpv_bytes_list[0]
+                    cache_key = f"{g}:{'tmr' if use_tomorrow_img else 'tdy'}:{group_date}"
                     fid = send_telegram_photo_card(
                         chat_id=chat_id,
                         group=g,
-                        raw_gpv_bytes=primary_gpv_bytes,
+                        raw_gpv_bytes=target_gpv_bytes,
                         caption=f"🖼️ Група {g} · дата {group_date} ({synced_stamp})",
                         date_label=group_date,
-                        cached_file_id=session_file_ids.get(g),
+                        cached_file_id=session_file_ids.get(cache_key),
                     )
                     if fid:
-                        session_file_ids[g] = fid
+                        session_file_ids[cache_key] = fid
     else:
         print("Нових графіків або змін немає.")
 

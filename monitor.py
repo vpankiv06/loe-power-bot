@@ -181,6 +181,15 @@ def format_full_group_message(
     return f"💡 Графік відключень: група {group}\n\n{joined_days}"
 
 
+def _is_gpv_schedule_url(src: str) -> bool:
+    low = src.lower()
+    if "_gpv" not in low:
+        return False
+    if "_banner" in low or "banner" in low or "kopiyka" in low:
+        return False
+    return True
+
+
 def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -207,7 +216,7 @@ def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
                 hasher.update(png_bytes)
                 images.append(Image.open(io.BytesIO(png_bytes)))
 
-            if "_GPV" in src:
+            if _is_gpv_schedule_url(src):
                 full_src = urljoin(LOE_URL, src)
                 try:
                     r = requests.get(full_src, timeout=20)

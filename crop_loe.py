@@ -1,26 +1,25 @@
 from io import BytesIO
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 import requests
 
 URL = "https://api.loe.lviv.ua/media/6b0bbc3c139f0_GPV.png"
 
-HEADER_BOX = (0.0, 0.04, 1.0, 0.19)
-
+# Підтягнуті межі без білих проміжків між картками (у частках від width та height)
 GROUP_BOXES = {
-    # Верхній ряд (y: 0.20 .. 0.49)
-    "1.1": (0.008, 0.20, 0.160, 0.49),
-    "1.2": (0.175, 0.20, 0.327, 0.49),
-    "2.1": (0.342, 0.20, 0.494, 0.49),
-    "2.2": (0.509, 0.20, 0.661, 0.49),
-    "3.1": (0.676, 0.20, 0.828, 0.49),
-    "3.2": (0.843, 0.20, 0.995, 0.49),
-    # Нижній ряд (y: 0.55 .. 0.84)
-    "4.1": (0.008, 0.55, 0.160, 0.84),
-    "4.2": (0.175, 0.55, 0.327, 0.84),
-    "5.1": (0.342, 0.55, 0.494, 0.84),
-    "5.2": (0.509, 0.55, 0.661, 0.84),
-    "6.1": (0.676, 0.55, 0.828, 0.84),
-    "6.2": (0.843, 0.55, 0.995, 0.84),
+    # Верхній ряд
+    "1.1": (0.012, 0.205, 0.156, 0.490),
+    "1.2": (0.179, 0.205, 0.323, 0.490),
+    "2.1": (0.346, 0.205, 0.490, 0.490),
+    "2.2": (0.513, 0.205, 0.657, 0.490),
+    "3.1": (0.680, 0.205, 0.824, 0.490),
+    "3.2": (0.847, 0.205, 0.991, 0.490),
+    # Нижній ряд
+    "4.1": (0.012, 0.550, 0.156, 0.835),
+    "4.2": (0.179, 0.550, 0.323, 0.835),
+    "5.1": (0.346, 0.550, 0.490, 0.835),
+    "5.2": (0.513, 0.550, 0.657, 0.835),
+    "6.1": (0.680, 0.550, 0.824, 0.835),
+    "6.2": (0.847, 0.550, 0.991, 0.835),
 }
 
 
@@ -30,7 +29,26 @@ def download_gpv_image(url: str = URL, timeout: int = 20) -> bytes:
     return resp.content
 
 
-def crop_group_card(image_bytes: bytes, group: str, with_header: bool = True) -> bytes:
+def _load_font(size: int) -> ImageFont.ImageFont:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "arialbd.ttf",
+    ]
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def crop_group_card(
+    image_bytes: bytes,
+    group: str,
+    date_label: str = "",
+    with_header: bool = False,
+) -> bytes:
     box = GROUP_BOXES.get(group)
     if not box:
         raise ValueError(f"Невідома група: {group}")
@@ -38,22 +56,23 @@ def crop_group_card(image_bytes: bytes, group: str, with_header: bool = True) ->
     img = Image.open(BytesIO(image_bytes)).convert("RGB")
     w, h = img.size
 
-    def to_px(b):
-        return (int(w * b[0]), int(h * b[1]), int(w * b[2]), int(h * b[3]))
+    x0 = max(0, int(round(w * box[0])))
+    y0 = max(0, int(round(h * box[1])))
+    x1 = min(w, int(round(w * box[2])))
+    y1 = min(h, int(round(h * box[3])))
 
-    card = img.crop(to_px(box))
+    card = img.crop((x0, y0, x1, y1)).copy()
 
-    if with_header:
-        header = img.crop(to_px(HEADER_BOX))
-        new_h = max(1, int(round(header.height * (card.width / max(1, header.width)))))
-        header_resized = header.resize((card.width, new_h), Image.Resampling.LANCZOS)
+    if date_label:
+        draw = ImageDraw.Draw(card)
+        font_size = max(18, int(round(card.height * 0.095)))
+        font = _load_font(font_size)
 
-        out = Image.new("RGB", (card.width, header_resized.height + card.height), (255, 255, 255))
-        out.paste(header_resized, (0, 0))
-        out.paste(card, (0, header_resized.height))
-    else:
-        out = card
+        # Розміщуємо дату праворуч від помаранчевого квадрата з номером групи (у верхній частині картки)
+        text_x = int(round(card.width * 0.34))
+        text_y = int(round(card.height * 0.085))
+        draw.text((text_x, text_y), date_label.strip(), fill=(35, 35, 35), font=font)
 
     buf = BytesIO()
-    out.save(buf, format="PNG", optimize=True)
+    card.save(buf, format="PNG", optimize=True)
     return buf.getvalue()

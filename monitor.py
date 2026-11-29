@@ -4,6 +4,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
+from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 import requests
 from PIL import Image
@@ -207,15 +208,17 @@ def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
                 images.append(Image.open(io.BytesIO(png_bytes)))
 
             if "_GPV" in src:
+                full_src = urljoin(LOE_URL, src)
                 try:
-                    r = requests.get(src, timeout=20)
+                    r = requests.get(full_src, timeout=20)
                     if r.ok and r.content:
                         with Image.open(io.BytesIO(r.content)) as im:
                             w, h = im.size
                         if w >= 600 and h >= 400:
                             raw_gpv_bytes_list.append(r.content)
+                            print(f"Знайдено GPV [{len(raw_gpv_bytes_list)}]: {full_src} ({w}x{h})")
                 except Exception as e:
-                    print(f"Не вдалося викачати GPV зображення {src}: {str(e)[:120]}")
+                    print(f"Не вдалося викачати GPV зображення {full_src}: {str(e)[:120]}")
 
         if not images:
             full_png = page.screenshot(full_page=True)

@@ -30,14 +30,3 @@ jobs:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
         run: python monitor.py
-
-      - name: Калібрування сітки графіка ЛОЕ
-        run: python crop_loe.py
-
-      - name: Завантажити тестову сітку
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: loe-grid-debug
-          path: debug_grid.png
-          if-no-files-found: ignore

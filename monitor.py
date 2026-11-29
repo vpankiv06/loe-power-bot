@@ -206,11 +206,14 @@ def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
                 hasher.update(png_bytes)
                 images.append(Image.open(io.BytesIO(png_bytes)))
 
-            if "_GPV" in src or "api.loe.lviv.ua/media/" in src:
+            if "_GPV" in src:
                 try:
                     r = requests.get(src, timeout=20)
                     if r.ok and r.content:
-                        raw_gpv_bytes_list.append(r.content)
+                        with Image.open(io.BytesIO(r.content)) as im:
+                            w, h = im.size
+                        if w >= 600 and h >= 400:
+                            raw_gpv_bytes_list.append(r.content)
                 except Exception as e:
                     print(f"Не вдалося викачати GPV зображення {src}: {str(e)[:120]}")
 

@@ -65,12 +65,12 @@ def crop_group_card(
 
     if date_label:
         draw = ImageDraw.Draw(card)
-        font_size = max(18, int(round(card.height * 0.105)))
+        font_size = max(17, int(round(card.height * 0.092)))
         font = _load_font(font_size)
 
-        # Розміщуємо дату праворуч від помаранчевого квадрата з номером групи (у верхній частині картки)
-        text_x = int(round(card.width * 0.35))
-        text_y = int(round(card.height * 0.095))
+        # Розміщуємо дату з чітким відступом праворуч від помаранчевого квадрата з номером групи
+        text_x = int(round(card.width * 0.39))
+        text_y = int(round(card.height * 0.10))
         draw.text((text_x, text_y), date_label.strip(), fill=(35, 35, 35), font=font)
 
     buf = BytesIO()

@@ -20,6 +20,7 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
+GPV_UPLOAD_CHAT_ID = os.environ.get("GPV_UPLOAD_CHAT_ID", "").strip()
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
 
@@ -187,6 +188,8 @@ def _is_gpv_schedule_url(src: str) -> bool:
         return False
     if "_banner" in low or "banner" in low or "kopiyka" in low:
         return False
+    if "_gpv-mobile" in low or "-mobile" in low or "_mobile" in low:
+        return False
     return True
 
 
@@ -318,25 +321,47 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 
 
-def send_telegram_message(chat_id: str, text: str) -> bool:
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+def upload_full_gpv_and_get_file_id(
+    chat_id: str,
+    image_bytes: bytes,
+    filename: str,
+    caption: str = "",
+    delete_after: bool = True,
+) -> str | None:
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     try:
+        data = {"chat_id": str(chat_id), "disable_notification": "true"}
+        if caption:
+            data["caption"] = caption[:1024]
         resp = requests.post(
             url,
-            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-            timeout=15,
+            data=data,
+            files={"photo": (filename, image_bytes, "image/png")},
+            timeout=30,
         )
-        if not resp.ok:
-            print(f"Помилка Telegram для {chat_id}: HTTP {resp.status_code} {resp.text[:160]}")
-            return False
-        data = resp.json()
-        if not data.get("ok"):
-            print(f"Telegram API відхилив повідомлення для {chat_id}: {data}")
-            return False
-        return True
+        if not resp.ok or not resp.json().get("ok"):
+            print(f"Не вдалося завантажити повне GPV для file_id у {chat_id}: {resp.text[:160]}")
+            return None
+
+        result = resp.json().get("result", {})
+        photos = result.get("photo", [])
+        file_id = photos[-1].get("file_id") if photos else None
+        msg_id = result.get("message_id")
+
+        if delete_after and msg_id:
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessage",
+                    json={"chat_id": str(chat_id), "message_id": msg_id},
+                    timeout=10,
+                )
+            except Exception:
+                pass
+
+        return file_id
     except Exception as e:
-        print(f"Виняток при надсиланні в Telegram для {chat_id}: {str(e)[:160]}")
-        return False
+        print(f"Виняток при отриманні file_id для повного GPV: {str(e)[:160]}")
+        return None
 
 
 def send_telegram_photo_card(
@@ -428,6 +453,7 @@ def main():
 
     users = sync_data.get("users", {})
     raw_last_state = sync_data.get("last_state", {})
+    raw_gpv_file_ids = sync_data.get("gpv_file_ids", {})
 
     last_state: dict[str, dict[str, list[str]]] = {}
     for g, val in raw_last_state.items():
@@ -442,6 +468,48 @@ def main():
             last_state[g] = cleaned
         else:
             last_state[g] = {}
+
+    gpv_file_ids: dict[str, str] = {}
+    if isinstance(raw_gpv_file_ids, dict):
+        for d_str, fid in raw_gpv_file_ids.items():
+            try:
+                if datetime.strptime(d_str, "%d.%m.%Y").date() >= today_date and isinstance(fid, str) and fid:
+                    gpv_file_ids[d_str] = fid
+            except ValueError:
+                pass
+
+    present_dates: list[str] = []
+    for item in analysis.groups:
+        for d in item.days:
+            try:
+                parsed_d = datetime.strptime(d.date, "%d.%m.%Y").date()
+                if parsed_d >= today_date and d.date not in present_dates:
+                    present_dates.append(d.date)
+            except ValueError:
+                continue
+    present_dates.sort(key=lambda s: datetime.strptime(s, "%d.%m.%Y"))
+
+    upload_chat_id = GPV_UPLOAD_CHAT_ID or (next(iter(users.keys()), ""))
+    if upload_chat_id and raw_gpv_bytes_list and present_dates:
+        # Зазвичай перше полотно — сьогодні, друге (якщо є) — завтра
+        date_to_bytes: dict[str, bytes] = {}
+        if len(present_dates) == 1:
+            date_to_bytes[present_dates[0]] = raw_gpv_bytes_list[-1]
+        else:
+            date_to_bytes[present_dates[0]] = raw_gpv_bytes_list[0]
+            date_to_bytes[present_dates[-1]] = raw_gpv_bytes_list[-1]
+
+        for d_str, img_bytes in date_to_bytes.items():
+            if d_str not in gpv_file_ids:
+                fid = upload_full_gpv_and_get_file_id(
+                    chat_id=upload_chat_id,
+                    image_bytes=img_bytes,
+                    filename=f"gpv_{d_str.replace('.', '_')}.png",
+                    caption=f"GPV {d_str}",
+                    delete_after=True,
+                )
+                if fid:
+                    gpv_file_ids[d_str] = fid
 
     schedules_for_kv: dict[str, str] = {}
     new_state: dict[str, dict[str, list[str]]] = {}
@@ -540,6 +608,7 @@ def main():
         json={
             "schedules": schedules_for_kv,
             "last_state": new_state,
+            "gpv_file_ids": gpv_file_ids,
             "page_hash": page_hash,
             "last_synced_at": synced_stamp,
         },

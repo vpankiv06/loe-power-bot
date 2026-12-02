@@ -500,16 +500,15 @@ def main():
             date_to_bytes[present_dates[-1]] = raw_gpv_bytes_list[-1]
 
         for d_str, img_bytes in date_to_bytes.items():
-            if d_str not in gpv_file_ids:
-                fid = upload_full_gpv_and_get_file_id(
-                    chat_id=upload_chat_id,
-                    image_bytes=img_bytes,
-                    filename=f"gpv_{d_str.replace('.', '_')}.png",
-                    caption=f"GPV {d_str}",
-                    delete_after=True,
-                )
-                if fid:
-                    gpv_file_ids[d_str] = fid
+            fid = upload_full_gpv_and_get_file_id(
+                chat_id=upload_chat_id,
+                image_bytes=img_bytes,
+                filename=f"gpv_{d_str.replace('.', '_')}.png",
+                caption=f"GPV {d_str}",
+                delete_after=True,
+            )
+            if fid:
+                gpv_file_ids[d_str] = fid
 
     schedules_for_kv: dict[str, str] = {}
     new_state: dict[str, dict[str, list[str]]] = {}

@@ -255,18 +255,36 @@ def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str, list
 
 
 def get_candidate_models(client: genai.Client) -> list[str]:
-    candidates = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    preferred = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
+    ]
+    blocked_tokens = (
+        "image",
+        "imagen",
+        "audio",
+        "tts",
+        "embedding",
+        "veo",
+        "lyria",
+        "robotics",
+        "computer-use",
+        "gemma",
+        "omni",
+        "2.0",
+        "1.5",
+    )
+    candidates = list(preferred)
     try:
         for m in client.models.list():
             name = (m.name or "").replace("models/", "")
             actions = getattr(m, "supported_actions", []) or []
+            low = name.lower()
             if (
                 name.startswith("gemini-")
-                and "flash" in name
-                and "embedding" not in name
-                and "imagen" not in name
-                and "tts" not in name
-                and "audio" not in name
+                and "flash" in low
+                and not any(tok in low for tok in blocked_tokens)
                 and (not actions or "generateContent" in actions)
                 and name not in candidates
             ):
@@ -296,8 +314,7 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     last_error = None
 
     for model_name in models_to_try:
-        retries = 2 if model_name == "gemini-2.5-flash" else 1
-        for attempt in range(retries):
+        for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -314,9 +331,14 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
                 last_error = e
                 err_str = str(e)
                 print(f"Модель {model_name} (спроба {attempt + 1}) помилка: {err_str[:140]}")
-                if "404" in err_str or "NOT_FOUND" in err_str:
+                if (
+                    "404" in err_str
+                    or "NOT_FOUND" in err_str
+                    or "429" in err_str
+                    or "RESOURCE_EXHAUSTED" in err_str
+                ):
                     break
-                time.sleep(2)
+                time.sleep(3)
 
     raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 

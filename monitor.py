@@ -745,29 +745,39 @@ def main():
     card_file_ids: dict[str, str] = {}
     if upload_chat_id:
         for g in sorted(new_state.keys()):
-            group_date = card_date_by_group.get(g, today_str)
-            is_tmr = group_date == tomorrow_str
-            group_intervals = new_state.get(g, {}).get(group_date, [])
-            group_upd = card_updated_by_group.get(g, synced_stamp)
-            try:
-                card_png = render_simple_group_card(
-                    group=g,
-                    date_str=group_date,
-                    intervals=group_intervals,
-                    updated_at=group_upd,
-                    is_tomorrow=is_tmr,
-                )
-                fid = upload_full_gpv_and_get_file_id(
-                    chat_id=upload_chat_id,
-                    image_bytes=card_png,
-                    filename=f"card_{g.replace('.', '_')}_{group_date.replace('.', '_')}.png",
-                    caption=f"Card {g} {group_date}",
-                    delete_after=True,
-                )
-                if fid:
-                    card_file_ids[g] = fid
-            except Exception as e:
-                print(f"Не вдалося згенерувати/завантажити картку для групи {g}: {str(e)[:120]}")
+            g_days = new_state.get(g, {})
+            if not isinstance(g_days, dict) or not g_days:
+                continue
+
+            sorted_d_strs = sorted(
+                g_days.keys(),
+                key=lambda s: datetime.strptime(s, "%d.%m.%Y"),
+            )
+            default_upd = card_updated_by_group.get(g, synced_stamp)
+
+            for d_str in sorted_d_strs:
+                is_tmr = d_str == tomorrow_str
+                d_intervals = g_days.get(d_str, [])
+                try:
+                    card_png = render_simple_group_card(
+                        group=g,
+                        date_str=d_str,
+                        intervals=d_intervals,
+                        updated_at=default_upd,
+                        is_tomorrow=is_tmr,
+                    )
+                    fid = upload_full_gpv_and_get_file_id(
+                        chat_id=upload_chat_id,
+                        image_bytes=card_png,
+                        filename=f"card_{g.replace('.', '_')}_{d_str.replace('.', '_')}.png",
+                        caption=f"Card {g} {d_str}",
+                        delete_after=True,
+                    )
+                    if fid:
+                        card_file_ids[f"{g}|{d_str}"] = fid
+                        card_file_ids[g] = fid
+                except Exception as e:
+                    print(f"Не вдалося згенерувати/завантажити картку для групи {g} ({d_str}): {str(e)[:120]}")
 
     session_file_ids: dict[str, str] = {}
     sent_cards = 0
@@ -792,7 +802,11 @@ def main():
                     group_intervals = new_state.get(g, {}).get(group_date, [])
                     group_upd = card_updated_by_group.get(g, synced_stamp)
                     cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}"
-                    pre_fid = card_file_ids.get(g) or session_file_ids.get(cache_key)
+                    pre_fid = (
+                        card_file_ids.get(f"{g}|{group_date}")
+                        or card_file_ids.get(g)
+                        or session_file_ids.get(cache_key)
+                    )
                     fid = send_simple_group_card(
                         chat_id=chat_id,
                         group=g,
@@ -805,6 +819,7 @@ def main():
                     )
                     if fid:
                         session_file_ids[cache_key] = fid
+                        card_file_ids[f"{g}|{group_date}"] = fid
                         card_file_ids[g] = fid
                         sent_cards += 1
                     add_log(

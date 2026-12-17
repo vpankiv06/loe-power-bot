@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 from google import genai
 from google.genai import types
 
-from crop_loe import crop_group_card
+from simple_card import render_simple_group_card
 
 LOE_URL = "https://poweron.loe.lviv.ua/"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -465,12 +465,14 @@ def upload_full_gpv_and_get_file_id(
         return None
 
 
-def send_telegram_photo_card(
+def send_simple_group_card(
     chat_id: str,
     group: str,
-    raw_gpv_bytes: bytes,
+    date_str: str,
+    intervals: list[str],
+    updated_at: str = "",
+    is_tomorrow: bool = False,
     caption: str = "",
-    date_label: str = "",
     cached_file_id: str | None = None,
 ) -> str | None:
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
@@ -484,11 +486,12 @@ def send_telegram_photo_card(
             if resp.ok and resp.json().get("ok"):
                 return cached_file_id
 
-        card_png = crop_group_card(
-            raw_gpv_bytes,
-            group,
-            date_label=date_label,
-            with_header=False,
+        card_png = render_simple_group_card(
+            group=group,
+            date_str=date_str,
+            intervals=intervals,
+            updated_at=updated_at,
+            is_tomorrow=is_tomorrow,
         )
         data = {"chat_id": str(chat_id)}
         if caption:
@@ -498,7 +501,7 @@ def send_telegram_photo_card(
         resp = requests.post(
             url,
             data=data,
-            files={"photo": (f"group_{group.replace('.', '_')}.png", card_png, "image/png")},
+            files={"photo": (f"card_{group.replace('.', '_')}.png", card_png, "image/png")},
             timeout=30,
         )
         if not resp.ok:
@@ -513,7 +516,7 @@ def send_telegram_photo_card(
         photos = res.get("result", {}).get("photo", [])
         return photos[-1].get("file_id") if photos else cached_file_id
     except Exception as e:
-        print(f"Виняток при надсиланні фото для {chat_id} (група {group}): {str(e)[:160]}")
+        print(f"Виняток при надсиланні спрощеної картки для {chat_id} (група {group}): {str(e)[:160]}")
         return cached_file_id
 
 
@@ -674,6 +677,7 @@ def main():
     new_state: dict[str, dict[str, list[str]]] = {}
     notifications_by_group: dict[str, list[str]] = {}
     card_date_by_group: dict[str, str] = {}
+    card_updated_by_group: dict[str, str] = {}
 
     for item in analysis.groups:
         g = item.group
@@ -690,6 +694,8 @@ def main():
 
         sorted_valid_days = sorted(valid_days, key=lambda x: datetime.strptime(x.date, "%d.%m.%Y"))
         card_date_by_group[g] = sorted_valid_days[-1].date
+        last_upd = extract_time_only(sorted_valid_days[-1].updated_at)
+        card_updated_by_group[g] = last_upd or synced_stamp
 
         prev_group_days = last_state.get(g, {})
         curr_group_days = dict(prev_group_days)
@@ -752,18 +758,21 @@ def main():
             subscribed = u_info.get("groups", [])
             changed_groups_for_user = [g for g in subscribed if g in notifications_by_group]
 
-            if changed_groups_for_user and raw_gpv_bytes_list:
+            if changed_groups_for_user:
                 for g in changed_groups_for_user:
                     group_date = card_date_by_group.get(g, today_str)
-                    use_tomorrow_img = group_date == tomorrow_str and len(raw_gpv_bytes_list) > 1
-                    target_gpv_bytes = raw_gpv_bytes_list[-1] if use_tomorrow_img else raw_gpv_bytes_list[0]
-                    cache_key = f"{g}:{'tmr' if use_tomorrow_img else 'tdy'}:{group_date}"
-                    fid = send_telegram_photo_card(
+                    is_tmr = group_date == tomorrow_str
+                    group_intervals = new_state.get(g, {}).get(group_date, [])
+                    group_upd = card_updated_by_group.get(g, synced_stamp)
+                    cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}"
+                    fid = send_simple_group_card(
                         chat_id=chat_id,
                         group=g,
-                        raw_gpv_bytes=target_gpv_bytes,
+                        date_str=group_date,
+                        intervals=group_intervals,
+                        updated_at=group_upd,
+                        is_tomorrow=is_tmr,
                         caption=f"🖼️ Група {g} · дата {group_date} ({synced_stamp})",
-                        date_label=group_date,
                         cached_file_id=session_file_ids.get(cache_key),
                     )
                     if fid:

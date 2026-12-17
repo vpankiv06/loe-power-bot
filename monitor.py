@@ -441,7 +441,7 @@ def upload_full_gpv_and_get_file_id(
             timeout=30,
         )
         if not resp.ok or not resp.json().get("ok"):
-            print(f"Не вдалося завантажити повне GPV для file_id у {chat_id}: {resp.text[:160]}")
+            print(f"Не вдалося завантажити фото для file_id у {chat_id}: {resp.text[:160]}")
             return None
 
         result = resp.json().get("result", {})
@@ -461,7 +461,7 @@ def upload_full_gpv_and_get_file_id(
 
         return file_id
     except Exception as e:
-        print(f"Виняток при отриманні file_id для повного GPV: {str(e)[:160]}")
+        print(f"Виняток при отриманні file_id для фото: {str(e)[:160]}")
         return None
 
 
@@ -742,6 +742,33 @@ def main():
 
     outage_stats = update_outage_stats(outage_stats, new_state, today_date)
 
+    card_file_ids: dict[str, str] = {}
+    if upload_chat_id:
+        for g in sorted(new_state.keys()):
+            group_date = card_date_by_group.get(g, today_str)
+            is_tmr = group_date == tomorrow_str
+            group_intervals = new_state.get(g, {}).get(group_date, [])
+            group_upd = card_updated_by_group.get(g, synced_stamp)
+            try:
+                card_png = render_simple_group_card(
+                    group=g,
+                    date_str=group_date,
+                    intervals=group_intervals,
+                    updated_at=group_upd,
+                    is_tomorrow=is_tmr,
+                )
+                fid = upload_full_gpv_and_get_file_id(
+                    chat_id=upload_chat_id,
+                    image_bytes=card_png,
+                    filename=f"card_{g.replace('.', '_')}_{group_date.replace('.', '_')}.png",
+                    caption=f"Card {g} {group_date}",
+                    delete_after=True,
+                )
+                if fid:
+                    card_file_ids[g] = fid
+            except Exception as e:
+                print(f"Не вдалося згенерувати/завантажити картку для групи {g}: {str(e)[:120]}")
+
     session_file_ids: dict[str, str] = {}
     sent_cards = 0
 
@@ -765,6 +792,7 @@ def main():
                     group_intervals = new_state.get(g, {}).get(group_date, [])
                     group_upd = card_updated_by_group.get(g, synced_stamp)
                     cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}"
+                    pre_fid = card_file_ids.get(g) or session_file_ids.get(cache_key)
                     fid = send_simple_group_card(
                         chat_id=chat_id,
                         group=g,
@@ -773,10 +801,11 @@ def main():
                         updated_at=group_upd,
                         is_tomorrow=is_tmr,
                         caption=f"🖼️ Група {g} · дата {group_date} ({synced_stamp})",
-                        cached_file_id=session_file_ids.get(cache_key),
+                        cached_file_id=pre_fid,
                     )
                     if fid:
                         session_file_ids[cache_key] = fid
+                        card_file_ids[g] = fid
                         sent_cards += 1
                     add_log(
                         event_logs,
@@ -797,6 +826,7 @@ def main():
             "schedules": schedules_for_kv,
             "last_state": new_state,
             "gpv_file_ids": gpv_file_ids,
+            "card_file_ids": card_file_ids,
             "page_hash": page_hash,
             "last_synced_at": synced_stamp,
             "logs": event_logs,

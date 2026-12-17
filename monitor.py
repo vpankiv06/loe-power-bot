@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 from google import genai
 from google.genai import types
 
-from simple_card import render_simple_group_card
+from simple_card import render_combined_group_card, render_simple_group_card
 
 LOE_URL = "https://poweron.loe.lviv.ua/"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -678,6 +678,7 @@ def main():
     notifications_by_group: dict[str, list[str]] = {}
     card_date_by_group: dict[str, str] = {}
     card_updated_by_group: dict[str, str] = {}
+    card_updated_by_group_date: dict[tuple[str, str], str] = {}
 
     for item in analysis.groups:
         g = item.group
@@ -696,6 +697,10 @@ def main():
         card_date_by_group[g] = sorted_valid_days[-1].date
         last_upd = extract_time_only(sorted_valid_days[-1].updated_at)
         card_updated_by_group[g] = last_upd or synced_stamp
+
+        for d in sorted_valid_days:
+            t_day = extract_time_only(d.updated_at)
+            card_updated_by_group_date[(g, d.date)] = t_day or synced_stamp
 
         prev_group_days = last_state.get(g, {})
         curr_group_days = dict(prev_group_days)
@@ -754,16 +759,26 @@ def main():
                 key=lambda s: datetime.strptime(s, "%d.%m.%Y"),
             )
             default_upd = card_updated_by_group.get(g, synced_stamp)
+            combined_entries: list[dict] = []
 
             for d_str in sorted_d_strs:
                 is_tmr = d_str == tomorrow_str
                 d_intervals = g_days.get(d_str, [])
+                d_upd = card_updated_by_group_date.get((g, d_str), default_upd)
+                combined_entries.append(
+                    {
+                        "date_str": d_str,
+                        "intervals": d_intervals,
+                        "updated_at": d_upd,
+                        "is_tomorrow": is_tmr,
+                    }
+                )
                 try:
                     card_png = render_simple_group_card(
                         group=g,
                         date_str=d_str,
                         intervals=d_intervals,
-                        updated_at=default_upd,
+                        updated_at=d_upd,
                         is_tomorrow=is_tmr,
                     )
                     fid = upload_full_gpv_and_get_file_id(
@@ -778,6 +793,21 @@ def main():
                         card_file_ids[g] = fid
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити картку для групи {g} ({d_str}): {str(e)[:120]}")
+
+            if combined_entries:
+                try:
+                    combined_png = render_combined_group_card(group=g, days_entries=combined_entries)
+                    comb_fid = upload_full_gpv_and_get_file_id(
+                        chat_id=upload_chat_id,
+                        image_bytes=combined_png,
+                        filename=f"card_{g.replace('.', '_')}_both.png",
+                        caption=f"Card {g} combined",
+                        delete_after=True,
+                    )
+                    if comb_fid:
+                        card_file_ids[f"{g}|both"] = comb_fid
+                except Exception as e:
+                    print(f"Не вдалося згенерувати/завантажити об'єднану картку для групи {g}: {str(e)[:120]}")
 
     session_file_ids: dict[str, str] = {}
     sent_cards = 0
@@ -800,7 +830,10 @@ def main():
                     group_date = card_date_by_group.get(g, today_str)
                     is_tmr = group_date == tomorrow_str
                     group_intervals = new_state.get(g, {}).get(group_date, [])
-                    group_upd = card_updated_by_group.get(g, synced_stamp)
+                    group_upd = card_updated_by_group_date.get(
+                        (g, group_date),
+                        card_updated_by_group.get(g, synced_stamp),
+                    )
                     cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}"
                     pre_fid = (
                         card_file_ids.get(f"{g}|{group_date}")

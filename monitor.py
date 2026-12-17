@@ -95,12 +95,17 @@ def format_diff_hm(diff_mins: int) -> str:
     return f"{m} хв"
 
 
-def calc_total_outage_duration(outages: list[str]) -> str:
+def calc_day_minutes(outages: list[str]) -> int:
     total_mins = 0
-    for iv in outages:
+    for iv in outages or []:
         bounds = parse_interval_bounds(iv)
         if bounds and bounds[1] > bounds[0]:
             total_mins += bounds[1] - bounds[0]
+    return total_mins
+
+
+def calc_total_outage_duration(outages: list[str]) -> str:
+    total_mins = calc_day_minutes(outages)
     if total_mins <= 0:
         return ""
     h, mins = divmod(total_mins, 60)
@@ -109,6 +114,48 @@ def calc_total_outage_duration(outages: list[str]) -> str:
     if h > 0:
         return f"{h} год"
     return f"{mins} хв"
+
+
+def update_outage_stats(
+    raw_stats: dict | None,
+    state_map: dict[str, dict[str, list[str]]],
+    today_date,
+) -> dict:
+    """
+    Зберігає тривалість відключень у хвилинах по місяцю (YYYY-MM), даті (ДД.ММ.РРРР) і групі.
+    Значення за конкретну дату перезаписується актуальним станом дня,
+    щоб часті зміни графіка протягом доби не задвоювали години.
+    """
+    stats = dict(raw_stats) if isinstance(raw_stats, dict) else {}
+
+    for group, days_map in (state_map or {}).items():
+        if not isinstance(days_map, dict):
+            continue
+        for date_str, intervals in days_map.items():
+            try:
+                d_obj = datetime.strptime(date_str, "%d.%m.%Y").date()
+            except ValueError:
+                continue
+            if d_obj < today_date:
+                continue
+
+            month_key = d_obj.strftime("%Y-%m")
+            month_bucket = stats.get(month_key)
+            if not isinstance(month_bucket, dict):
+                month_bucket = {}
+            days_bucket = month_bucket.get("days")
+            if not isinstance(days_bucket, dict):
+                days_bucket = {}
+            day_groups = days_bucket.get(date_str)
+            if not isinstance(day_groups, dict):
+                day_groups = {}
+
+            day_groups[group] = calc_day_minutes(intervals if isinstance(intervals, list) else [])
+            days_bucket[date_str] = day_groups
+            month_bucket["days"] = days_bucket
+            stats[month_key] = month_bucket
+
+    return stats
 
 
 def format_intervals_inline(outages: list[str]) -> str:
@@ -484,7 +531,23 @@ def main():
         event_logs = event_logs[-MAX_LOG_ENTRIES:]
 
     now_kyiv = datetime.now(KYIV_TZ)
+    today_date = now_kyiv.date()
+    today_str = today_date.strftime("%d.%m.%Y")
+    tomorrow_str = (today_date + timedelta(days=1)).strftime("%d.%m.%Y")
     synced_stamp = now_kyiv.strftime("%d.%m.%Y %H:%M")
+
+    raw_last_state = sync_data.get("last_state", {})
+    raw_outage_stats = sync_data.get("outage_stats", {})
+
+    state_for_stats: dict[str, dict[str, list[str]]] = {}
+    if isinstance(raw_last_state, dict):
+        for g, val in raw_last_state.items():
+            if isinstance(val, dict):
+                state_for_stats[g] = {
+                    d_str: ivs for d_str, ivs in val.items() if isinstance(ivs, list)
+                }
+
+    outage_stats = update_outage_stats(raw_outage_stats, state_for_stats, today_date)
 
     try:
         text, images, page_hash, raw_gpv_bytes_list = scrape_loe_page()
@@ -493,7 +556,11 @@ def main():
         requests.post(
             f"{WORKER_URL}/sync",
             headers=headers,
-            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            json={
+                "last_synced_at": synced_stamp,
+                "logs": event_logs,
+                "outage_stats": outage_stats,
+            },
             timeout=15,
         ).raise_for_status()
         raise
@@ -504,7 +571,11 @@ def main():
         requests.post(
             f"{WORKER_URL}/sync",
             headers=headers,
-            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            json={
+                "last_synced_at": synced_stamp,
+                "logs": event_logs,
+                "outage_stats": outage_stats,
+            },
             timeout=15,
         ).raise_for_status()
         print(f"Сторінка не змінилася (хеш збігається). Завершено за {time.time() - t0:.1f} с.")
@@ -518,7 +589,11 @@ def main():
         requests.post(
             f"{WORKER_URL}/sync",
             headers=headers,
-            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            json={
+                "last_synced_at": synced_stamp,
+                "logs": event_logs,
+                "outage_stats": outage_stats,
+            },
             timeout=15,
         ).raise_for_status()
         raise
@@ -528,18 +603,17 @@ def main():
         requests.post(
             f"{WORKER_URL}/sync",
             headers=headers,
-            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            json={
+                "last_synced_at": synced_stamp,
+                "logs": event_logs,
+                "outage_stats": outage_stats,
+            },
             timeout=15,
         ).raise_for_status()
         print("Не вдалося отримати дані графіків зі сторінки.")
         return
 
-    today_date = now_kyiv.date()
-    today_str = today_date.strftime("%d.%m.%Y")
-    tomorrow_str = (today_date + timedelta(days=1)).strftime("%d.%m.%Y")
-
     users = sync_data.get("users", {})
-    raw_last_state = sync_data.get("last_state", {})
     raw_gpv_file_ids = sync_data.get("gpv_file_ids", {})
 
     last_state: dict[str, dict[str, list[str]]] = {}
@@ -660,6 +734,8 @@ def main():
             joined_events = "\n\n━━━━━━━━━━━━━━\n\n".join(group_events)
             notifications_by_group[g] = [f"{joined_events}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
 
+    outage_stats = update_outage_stats(outage_stats, new_state, today_date)
+
     session_file_ids: dict[str, str] = {}
     sent_cards = 0
 
@@ -715,6 +791,7 @@ def main():
             "page_hash": page_hash,
             "last_synced_at": synced_stamp,
             "logs": event_logs,
+            "outage_stats": outage_stats,
         },
         timeout=15,
     ).raise_for_status()

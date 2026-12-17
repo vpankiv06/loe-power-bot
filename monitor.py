@@ -22,6 +22,16 @@ WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
 GPV_UPLOAD_CHAT_ID = os.environ.get("GPV_UPLOAD_CHAT_ID", "").strip()
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
+MAX_LOG_ENTRIES = 100
+
+
+class LogEntry(BaseModel):
+    ts: str
+    scope: str  # "system" | "user"
+    level: str  # "INFO" | "WARN" | "ERROR"
+    event: str
+    user_id: str | None = None
+    details: str = ""
 
 
 class DayOutages(BaseModel):
@@ -38,6 +48,28 @@ class GroupSchedule(BaseModel):
 class FullScheduleAnalysis(BaseModel):
     has_data: bool = Field(description="True, якщо вдалося знайти графіки відключень на сторінці")
     groups: list[GroupSchedule] = Field(description="Список усіх 12 підгруп від 1.1 до 6.2")
+
+
+def add_log(
+    logs: list[dict],
+    event: str,
+    scope: str = "system",
+    level: str = "INFO",
+    user_id: str | None = None,
+    details: str = "",
+) -> None:
+    ts = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M:%S")
+    entry = LogEntry(
+        ts=ts,
+        scope=scope,
+        level=level,
+        event=event,
+        user_id=str(user_id) if user_id is not None else None,
+        details=details[:240],
+    )
+    logs.append(entry.model_dump())
+    if len(logs) > MAX_LOG_ENTRIES:
+        del logs[:-MAX_LOG_ENTRIES]
 
 
 def parse_interval_bounds(iv: str) -> tuple[int, int, str, str] | None:
@@ -441,31 +473,64 @@ def send_telegram_photo_card(
 def main():
     t0 = time.time()
     print("1. Швидка перевірка сторінки Львівобленерго...")
-    text, images, page_hash, raw_gpv_bytes_list = scrape_loe_page()
 
     headers = {"Authorization": f"Bearer {SYNC_SECRET}"}
     sync_resp = requests.get(f"{WORKER_URL}/sync", headers=headers, timeout=15)
     sync_resp.raise_for_status()
     sync_data = sync_resp.json()
 
+    event_logs: list[dict] = list(sync_data.get("logs") or [])
+    if len(event_logs) > MAX_LOG_ENTRIES:
+        event_logs = event_logs[-MAX_LOG_ENTRIES:]
+
     now_kyiv = datetime.now(KYIV_TZ)
     synced_stamp = now_kyiv.strftime("%d.%m.%Y %H:%M")
 
-    prev_hash = sync_data.get("page_hash", "")
-    if prev_hash and prev_hash == page_hash:
+    try:
+        text, images, page_hash, raw_gpv_bytes_list = scrape_loe_page()
+    except Exception as e:
+        add_log(event_logs, "scrape_error", scope="system", level="ERROR", details=str(e))
         requests.post(
             f"{WORKER_URL}/sync",
             headers=headers,
-            json={"last_synced_at": synced_stamp},
+            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            timeout=15,
+        ).raise_for_status()
+        raise
+
+    prev_hash = sync_data.get("page_hash", "")
+    if prev_hash and prev_hash == page_hash:
+        add_log(event_logs, "no_change", scope="system", level="INFO", details=f"hash={page_hash[:10]}")
+        requests.post(
+            f"{WORKER_URL}/sync",
+            headers=headers,
+            json={"last_synced_at": synced_stamp, "logs": event_logs},
             timeout=15,
         ).raise_for_status()
         print(f"Сторінка не змінилася (хеш збігається). Завершено за {time.time() - t0:.1f} с.")
         return
 
     print("2. Виявлено зміни на сторінці! Розпізнаємо графіки...")
-    analysis = analyze_all_groups(text, images)
+    try:
+        analysis = analyze_all_groups(text, images)
+    except Exception as e:
+        add_log(event_logs, "ai_parse_error", scope="system", level="ERROR", details=str(e))
+        requests.post(
+            f"{WORKER_URL}/sync",
+            headers=headers,
+            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            timeout=15,
+        ).raise_for_status()
+        raise
 
     if not analysis.has_data or not analysis.groups:
+        add_log(event_logs, "empty_analysis", scope="system", level="WARN", details="has_data=False або порожній список груп")
+        requests.post(
+            f"{WORKER_URL}/sync",
+            headers=headers,
+            json={"last_synced_at": synced_stamp, "logs": event_logs},
+            timeout=15,
+        ).raise_for_status()
         print("Не вдалося отримати дані графіків зі сторінки.")
         return
 
@@ -513,7 +578,6 @@ def main():
 
     upload_chat_id = GPV_UPLOAD_CHAT_ID or (next(iter(users.keys()), ""))
     if upload_chat_id and raw_gpv_bytes_list and present_dates:
-        # Зазвичай перше полотно — сьогодні, друге (якщо є) — завтра
         date_to_bytes: dict[str, bytes] = {}
         if len(present_dates) == 1:
             date_to_bytes[present_dates[0]] = raw_gpv_bytes_list[-1]
@@ -597,9 +661,17 @@ def main():
             notifications_by_group[g] = [f"{joined_events}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
 
     session_file_ids: dict[str, str] = {}
+    sent_cards = 0
 
     if notifications_by_group:
         print(f"Є події для груп: {', '.join(notifications_by_group.keys())}")
+        add_log(
+            event_logs,
+            "schedule_changed",
+            scope="system",
+            level="INFO",
+            details=f"групи={','.join(sorted(notifications_by_group.keys()))}",
+        )
         for chat_id, u_info in users.items():
             subscribed = u_info.get("groups", [])
             changed_groups_for_user = [g for g in subscribed if g in notifications_by_group]
@@ -620,7 +692,17 @@ def main():
                     )
                     if fid:
                         session_file_ids[cache_key] = fid
+                        sent_cards += 1
+                    add_log(
+                        event_logs,
+                        "notify_sent",
+                        scope="user",
+                        level="INFO",
+                        user_id=str(chat_id),
+                        details=f"група={g}, дата={group_date}",
+                    )
     else:
+        add_log(event_logs, "hash_changed_no_group_diff", scope="system", level="INFO")
         print("Нових графіків або змін немає.")
 
     requests.post(
@@ -632,10 +714,11 @@ def main():
             "gpv_file_ids": gpv_file_ids,
             "page_hash": page_hash,
             "last_synced_at": synced_stamp,
+            "logs": event_logs,
         },
         timeout=15,
     ).raise_for_status()
-    print(f"Дані успішно синхронізовано за {time.time() - t0:.1f} с.")
+    print(f"Дані успішно синхронізовано за {time.time() - t0:.1f} с. (карток надіслано: {sent_cards})")
 
 
 if __name__ == "__main__":

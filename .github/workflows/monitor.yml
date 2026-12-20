@@ -1,6 +1,8 @@
 name: LOE Power Schedule Monitor
 
 on:
+  schedule:
+    - cron: '*/3 * * * *'
   workflow_dispatch:
 
 concurrency:

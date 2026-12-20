@@ -383,7 +383,7 @@ def _draw_day_section(
     )
     draw.text((inner_x + 14, hy + (grp_box_h - gh) // 2 - 1), grp_text, font=fonts["group"], fill=palette["group_text"])
 
-    date_label = date_str or "—"
+    date_label = (date_str or "").strip() or "—"
     dw, dh = _text_size(draw, date_label, fonts["date"])
     date_pill_w = dw + 24
     date_pill_h = 38
@@ -658,6 +658,9 @@ def render_all_groups_card(
     cols: int = 3,
 ) -> bytes:
     items = [g for g in (groups_data or []) if isinstance(g, dict) and g.get("group")]
+    if not items:
+        raise ValueError("groups_data is empty")
+
     cols = max(1, min(3, cols))
     rows_count = max(1, math.ceil(len(items) / cols))
 
@@ -689,7 +692,7 @@ def render_all_groups_card(
     overlay = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    meta_right = f"{date_str}"
+    meta_right = (date_str or "").strip() or "—"
     cur_y = _draw_title_box(
         draw,
         width=width,
@@ -757,7 +760,7 @@ def render_all_groups_card(
                     if is_chg:
                         b_txt = "Змінено"
                         bw, _ = _text_size(draw, b_txt, fonts["badge"])
-                        bx0 = x1 - 28 - bw - 14
+                        bx0 = max(x0 + 50 + iw + 10, x1 - 28 - bw - 14)
                         _draw_rounded_box(draw, (bx0, iy + 8, bx0 + bw + 14, iy + 34), radius=7, fill=palette["changed_border"])
                         draw.text((bx0 + 7, iy + 12), b_txt, font=fonts["badge"], fill=(12, 18, 30, 255))
 

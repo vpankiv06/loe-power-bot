@@ -4,7 +4,6 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
-from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 import requests
 from PIL import Image
@@ -126,11 +125,6 @@ def update_outage_stats(
     state_map: dict[str, dict[str, list[str]]],
     today_date,
 ) -> dict:
-    """
-    Зберігає тривалість відключень у хвилинах по місяцю (YYYY-MM), даті (ДД.ММ.РРРР) і групі.
-    Значення за конкретну дату перезаписується актуальним станом дня,
-    щоб часті зміни графіка протягом доби не задвоювали години.
-    """
     stats = dict(raw_stats) if isinstance(raw_stats, dict) else {}
 
     for group, days_map in (state_map or {}).items():
@@ -167,16 +161,6 @@ def format_intervals_inline(outages: list[str]) -> str:
     if not outages:
         return "вимкнень не заплановано"
     return ", ".join(x.strip() for x in outages)
-
-
-def extract_time_only(raw_updated: str) -> str:
-    cleaned = raw_updated.strip()
-    if not cleaned:
-        return ""
-    m = re.search(r"(\d{1,2}:\d{2})", cleaned)
-    if m:
-        return m.group(1)
-    return re.sub(r"^(?:останнє оновлення графіку\s+)?станом на\s+", "", cleaned, flags=re.I).strip()
 
 
 def format_day_block(day: DayOutages, label: str = "", synced_stamp: str = "") -> str:
@@ -267,18 +251,7 @@ def format_full_group_message(
     return f"💡 Графік відключень: група {group}\n\n{joined_days}"
 
 
-def _is_gpv_schedule_url(src: str) -> bool:
-    low = src.lower()
-    if "_gpv" not in low:
-        return False
-    if "_banner" in low or "banner" in low or "kopiyka" in low:
-        return False
-    if "_gpv-mobile" in low or "-mobile" in low or "_mobile" in low:
-        return False
-    return True
-
-
-def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
+def _scrape_once() -> tuple[str, list[Image.Image], str]:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -294,28 +267,13 @@ def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
         hasher.update(page_text.encode("utf-8"))
 
         images = []
-        raw_gpv_bytes_list: list[bytes] = []
         img_elements = page.query_selector_all("img")
         for img in img_elements:
-            src = (img.get_attribute("src") or "").strip()
             box = img.bounding_box()
             if box and box["width"] > 350 and box["height"] > 200:
                 png_bytes = img.screenshot()
                 hasher.update(png_bytes)
                 images.append(Image.open(io.BytesIO(png_bytes)))
-
-            if _is_gpv_schedule_url(src):
-                full_src = urljoin(LOE_URL, src)
-                try:
-                    r = requests.get(full_src, timeout=20)
-                    if r.ok and r.content:
-                        with Image.open(io.BytesIO(r.content)) as im:
-                            w, h = im.size
-                        if w >= 600 and h >= 400:
-                            raw_gpv_bytes_list.append(r.content)
-                            print(f"Знайдено GPV [{len(raw_gpv_bytes_list)}]: {full_src} ({w}x{h})")
-                except Exception as e:
-                    print(f"Не вдалося викачати GPV зображення {full_src}: {str(e)[:120]}")
 
         if not images:
             full_png = page.screenshot(full_page=True)
@@ -323,10 +281,10 @@ def _scrape_once() -> tuple[str, list[Image.Image], str, list[bytes]]:
             images.append(Image.open(io.BytesIO(full_png)))
 
         browser.close()
-        return page_text, images, hasher.hexdigest(), raw_gpv_bytes_list
+        return page_text, images, hasher.hexdigest()
 
 
-def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str, list[bytes]]:
+def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
     last_err = None
     for attempt in range(1, retries + 1):
         try:
@@ -417,7 +375,7 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
     raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 
 
-def upload_full_gpv_and_get_file_id(
+def upload_card_and_get_file_id(
     chat_id: str,
     image_bytes: bytes,
     filename: str,
@@ -436,7 +394,7 @@ def upload_full_gpv_and_get_file_id(
             timeout=30,
         )
         if not resp.ok or not resp.json().get("ok"):
-            print(f"Не вдалося завантажити фото для file_id у {chat_id}: {resp.text[:160]}")
+            print(f"Не вдалося завантажити картку для file_id у {chat_id}: {resp.text[:160]}")
             return None
 
         result = resp.json().get("result", {})
@@ -456,7 +414,7 @@ def upload_full_gpv_and_get_file_id(
 
         return file_id
     except Exception as e:
-        print(f"Виняток при отриманні file_id для фото: {str(e)[:160]}")
+        print(f"Виняток при отриманні file_id для картки: {str(e)[:160]}")
         return None
 
 
@@ -585,6 +543,13 @@ def _upload_all_groups_cards(
     if any(tomorrow_str in (state_map.get(g) or {}) for g in sorted_groups):
         dates_for_all.append(tomorrow_str)
 
+    # Прибираємо застарілі ключі all|<дата>, щоб не тягнулися минулі дні
+    for k in list(card_file_ids.keys()):
+        if k.startswith("all|"):
+            d_key = k.split("|", 1)[1]
+            if d_key not in dates_for_all:
+                del card_file_ids[k]
+
     for d_str in dates_for_all:
         if force_dates is not None and d_str not in force_dates:
             continue
@@ -608,7 +573,7 @@ def _upload_all_groups_cards(
                 date_str=d_str,
                 updated_at=synced_stamp,
             )
-            all_fid = upload_full_gpv_and_get_file_id(
+            all_fid = upload_card_and_get_file_id(
                 chat_id=upload_chat_id,
                 image_bytes=all_png,
                 filename=f"card_all_{d_str.replace('.', '_')}.png",
@@ -617,7 +582,7 @@ def _upload_all_groups_cards(
             )
             if all_fid:
                 card_file_ids[f"all|{d_str}"] = all_fid
-                print(f"Завантажено загальну картку all|{d_str}")
+                print(f"Завантажено нашу загальну картку all|{d_str}")
             elif event_logs is not None:
                 add_log(event_logs, "all_card_upload_fail", scope="system", level="ERROR", details=f"date={d_str}")
         except Exception as e:
@@ -664,7 +629,7 @@ def main():
     outage_stats = update_outage_stats(raw_outage_stats, state_for_stats, today_date)
 
     try:
-        text, images, page_hash, raw_gpv_bytes_list = scrape_loe_page()
+        text, images, page_hash = scrape_loe_page()
     except Exception as e:
         add_log(event_logs, "scrape_error", scope="system", level="ERROR", details=str(e))
         requests.post(
@@ -716,6 +681,7 @@ def main():
                 f"{WORKER_URL}/sync",
                 headers=headers,
                 json={
+                    "gpv_file_ids": {},
                     "card_file_ids": updated_card_ids,
                     "last_synced_at": synced_stamp,
                     "logs": event_logs,
@@ -772,8 +738,6 @@ def main():
         print("Не вдалося отримати дані графіків зі сторінки.")
         return
 
-    raw_gpv_file_ids = sync_data.get("gpv_file_ids", {})
-
     last_state: dict[str, dict[str, list[str]]] = {}
     for g, val in raw_last_state.items():
         if isinstance(val, dict):
@@ -788,51 +752,10 @@ def main():
         else:
             last_state[g] = {}
 
-    gpv_file_ids: dict[str, str] = {}
-    if isinstance(raw_gpv_file_ids, dict):
-        for d_str, fid in raw_gpv_file_ids.items():
-            try:
-                if datetime.strptime(d_str, "%d.%m.%Y").date() >= today_date and isinstance(fid, str) and fid:
-                    gpv_file_ids[d_str] = fid
-            except ValueError:
-                pass
-
-    present_dates: list[str] = []
-    for item in analysis.groups:
-        for d in item.days:
-            try:
-                parsed_d = datetime.strptime(d.date, "%d.%m.%Y").date()
-                if parsed_d >= today_date and d.date not in present_dates:
-                    present_dates.append(d.date)
-            except ValueError:
-                continue
-    present_dates.sort(key=lambda s: datetime.strptime(s, "%d.%m.%Y"))
-
-    if upload_chat_id and raw_gpv_bytes_list and present_dates:
-        date_to_bytes: dict[str, bytes] = {}
-        if len(present_dates) == 1:
-            date_to_bytes[present_dates[0]] = raw_gpv_bytes_list[-1]
-        else:
-            date_to_bytes[present_dates[0]] = raw_gpv_bytes_list[0]
-            date_to_bytes[present_dates[-1]] = raw_gpv_bytes_list[-1]
-
-        for d_str, img_bytes in date_to_bytes.items():
-            fid = upload_full_gpv_and_get_file_id(
-                chat_id=upload_chat_id,
-                image_bytes=img_bytes,
-                filename=f"gpv_{d_str.replace('.', '_')}.png",
-                caption=f"GPV {d_str}",
-                delete_after=True,
-            )
-            if fid:
-                gpv_file_ids[d_str] = fid
-
     schedules_for_kv: dict[str, str] = {}
     new_state: dict[str, dict[str, list[str]]] = {}
     notifications_by_group: dict[str, list[str]] = {}
     card_date_by_group: dict[str, str] = {}
-    card_updated_by_group: dict[str, str] = {}
-    card_updated_by_group_date: dict[tuple[str, str], str] = {}
     changed_intervals_by_group_date: dict[tuple[str, str], list[str]] = {}
 
     for item in analysis.groups:
@@ -850,10 +773,6 @@ def main():
 
         sorted_valid_days = sorted(valid_days, key=lambda x: datetime.strptime(x.date, "%d.%m.%Y"))
         card_date_by_group[g] = sorted_valid_days[-1].date
-        card_updated_by_group[g] = synced_stamp
-
-        for d in sorted_valid_days:
-            card_updated_by_group_date[(g, d.date)] = synced_stamp
 
         prev_group_days = last_state.get(g, {})
         curr_group_days = dict(prev_group_days)
@@ -948,7 +867,7 @@ def main():
                         is_tomorrow=is_tmr,
                         changed_intervals=d_changed,
                     )
-                    fid = upload_full_gpv_and_get_file_id(
+                    fid = upload_card_and_get_file_id(
                         chat_id=upload_chat_id,
                         image_bytes=card_png,
                         filename=f"card_{g.replace('.', '_')}_{d_str.replace('.', '_')}.png",
@@ -964,7 +883,7 @@ def main():
             if combined_entries:
                 try:
                     combined_png = _render_combined_card_safe(group=g, days_entries=combined_entries)
-                    comb_fid = upload_full_gpv_and_get_file_id(
+                    comb_fid = upload_card_and_get_file_id(
                         chat_id=upload_chat_id,
                         image_bytes=combined_png,
                         filename=f"card_{g.replace('.', '_')}_both.png",
@@ -1009,7 +928,6 @@ def main():
                     group_date = card_date_by_group.get(g, today_str)
                     is_tmr = group_date == tomorrow_str
                     group_intervals = new_state.get(g, {}).get(group_date, [])
-                    group_upd = synced_stamp
                     group_changed = changed_intervals_by_group_date.get((g, group_date), [])
                     chg_hash = hashlib.sha256(",".join(sorted(group_changed)).encode("utf-8")).hexdigest()[:8]
                     cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}:{chg_hash}"
@@ -1027,7 +945,7 @@ def main():
                         group=g,
                         date_str=group_date,
                         intervals=group_intervals,
-                        updated_at=group_upd,
+                        updated_at=synced_stamp,
                         is_tomorrow=is_tmr,
                         changed_intervals=group_changed,
                         caption=f"🖼️ Група {g} · дата {group_date} · станом на {synced_stamp}",
@@ -1057,7 +975,7 @@ def main():
         json={
             "schedules": schedules_for_kv,
             "last_state": new_state,
-            "gpv_file_ids": gpv_file_ids,
+            "gpv_file_ids": {},
             "card_file_ids": card_file_ids,
             "page_hash": page_hash,
             "last_synced_at": synced_stamp,

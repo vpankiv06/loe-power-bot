@@ -218,6 +218,7 @@ def _build_fonts_and_palette():
         "date": _load_font(21, bold=True),
         "badge": _load_font(15, bold=True),
         "meta": _load_font(19, bold=False),
+        "meta_pill": _load_font(18, bold=True),
         "group": _load_font(34, bold=True),
         "grid_group": _load_font(22, bold=True),
         "grid_iv": _load_font(17, bold=True),
@@ -294,10 +295,30 @@ def _draw_title_box(
     snow_gap = 14.0
     text_y = top_y + (box_h - th) // 2 - 1
 
+    left_pill_right = pad_x + 22
     if left_meta:
-        _, lh = _text_size(draw, left_meta, fonts["meta"])
-        draw.text((pad_x + 26, top_y + (box_h - lh) // 2 - 1), left_meta, font=fonts["meta"], fill=palette["muted"])
+        lw, lh = _text_size(draw, left_meta, fonts["meta_pill"])
+        lp_w = lw + 26
+        lp_h = 42
+        lp_x1 = pad_x + 22
+        lp_y1 = top_y + (box_h - lp_h) // 2
+        _draw_rounded_box(
+            draw,
+            (lp_x1, lp_y1, lp_x1 + lp_w, lp_y1 + lp_h),
+            radius=11,
+            fill=palette["pill_bg"],
+            outline=palette["border"],
+            width=1,
+        )
+        draw.text(
+            (lp_x1 + 13, lp_y1 + (lp_h - lh) // 2 - 1),
+            left_meta,
+            font=fonts["meta_pill"],
+            fill=palette["text"],
+        )
+        left_pill_right = lp_x1 + lp_w + 16
 
+    right_pill_left = width - pad_x - 22
     if right_meta:
         mw, mh = _text_size(draw, right_meta, fonts["date"])
         pill_w = mw + 28
@@ -313,30 +334,24 @@ def _draw_title_box(
             width=1,
         )
         draw.text((px1 + 14, py1 + (pill_h - mh) // 2 - 1), right_meta, font=fonts["date"], fill=palette["title"])
+        right_pill_left = px1 - 16
 
-        total_title_w = tw + snow_gap + snow_r * 2
-        start_x = (width - total_title_w) // 2
-        draw.text((start_x, text_y), title_txt, font=fonts["title"], fill=palette["title"])
-        _draw_detailed_snowflake(
-            draw,
-            start_x + tw + snow_gap + snow_r,
-            top_y + box_h / 2.0,
-            snow_r,
-            (145, 222, 255, 250),
-            width=2,
-        )
+    total_title_w = tw + snow_gap + snow_r * 2
+    if left_meta or right_meta:
+        avail_w = max(120, right_pill_left - left_pill_right)
+        start_x = left_pill_right + max(0, (avail_w - total_title_w) // 2)
     else:
-        total_content_w = tw + snow_gap + snow_r * 2
-        start_x = pad_x + max(20, ((width - pad_x * 2) - total_content_w) // 2)
-        draw.text((start_x, text_y), title_txt, font=fonts["title"], fill=palette["title"])
-        _draw_detailed_snowflake(
-            draw,
-            start_x + tw + snow_gap + snow_r,
-            top_y + box_h / 2.0,
-            snow_r,
-            (145, 222, 255, 250),
-            width=2,
-        )
+        start_x = pad_x + max(20, ((width - pad_x * 2) - total_title_w) // 2)
+
+    draw.text((start_x, text_y), title_txt, font=fonts["title"], fill=palette["title"])
+    _draw_detailed_snowflake(
+        draw,
+        start_x + tw + snow_gap + snow_r,
+        top_y + box_h / 2.0,
+        snow_r,
+        (145, 222, 255, 250),
+        width=2,
+    )
 
     return box_bottom + 24
 
@@ -716,7 +731,7 @@ def render_all_groups_card(
                 continue
             ivs = [x.strip() for x in (items[idx].get("intervals") or []) if _format_interval_label(x)]
             cnt = max(1, len(ivs))
-            cell_h = 16 + 44 + 16 + cnt * 44 + (cnt - 1) * 8 + 18
+            cell_h = 72 + cnt * 44 + max(0, cnt - 1) * 8 + 20
             max_h = max(max_h, cell_h)
         row_heights.append(max_h)
 
@@ -732,7 +747,7 @@ def render_all_groups_card(
         pad_x=pad_x,
         top_y=pad_y,
         title_txt="Графік погодинних відключень · Усі групи",
-        left_meta=f"Оновлено: {hhmm}",
+        left_meta=f"Дані станом на: {hhmm}",
         right_meta=(date_str or "").strip() or "—",
         fonts=fonts,
         palette=palette,

@@ -423,7 +423,7 @@ def _draw_day_section(
         draw.text((bx + 9, by + (badge_h - bh) // 2 - 1), badge_txt, font=fonts["badge"], fill=palette["tomorrow_text"])
 
     upd_clean = (updated_at or "").strip()
-    meta_txt = f"Інформація станом на: {upd_clean}" if upd_clean else "Актуальний графік"
+    meta_txt = f"Інформація станом на: {upd_clean}" if upd_clean else "Інформація станом на"
     draw.text((inner_x, hy + grp_box_h + 6), meta_txt, font=fonts["meta"], fill=palette["muted"])
 
     line_y = card_top + card_pad_y + header_block_h + 6
@@ -683,7 +683,7 @@ def render_all_groups_card(
         row_heights.append(max_h)
 
     upd_clean = (updated_at or "").strip()
-    meta_h = 44 if upd_clean else 0
+    meta_h = 44
     total_h = pad_y + 82 + meta_h + sum(row_heights) + gap * max(0, rows_count - 1) + 46 + pad_y
     canvas = _build_winter_canvas(width, total_h)
     overlay = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
@@ -701,11 +701,10 @@ def render_all_groups_card(
         palette=palette,
     )
 
-    if upd_clean:
-        meta_txt = f"Дані станом на: {upd_clean}"
-        mw, mh = _text_size(draw, meta_txt, fonts["meta"])
-        draw.text((pad_x + 8, cur_y - 10 + (32 - mh) // 2), meta_txt, font=fonts["meta"], fill=palette["muted"])
-        cur_y += meta_h
+    meta_txt = f"Дані станом на: {upd_clean}" if upd_clean else "Дані станом на"
+    mw, mh = _text_size(draw, meta_txt, fonts["meta"])
+    draw.text((pad_x + 8, cur_y - 10 + (32 - mh) // 2), meta_txt, font=fonts["meta"], fill=palette["muted"])
+    cur_y += meta_h
 
     for r, rh in enumerate(row_heights):
         for c in range(cols):

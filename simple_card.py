@@ -8,6 +8,11 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
+ALL_GROUPS_ORDER = [
+    "1.1", "1.2", "2.1", "2.2", "3.1", "3.2",
+    "4.1", "4.2", "5.1", "5.2", "6.1", "6.2",
+]
+
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
     candidates = (
@@ -209,14 +214,13 @@ def _build_winter_canvas(width: int, height: int) -> Image.Image:
 
 def _build_fonts_and_palette():
     fonts = {
-        "title": _load_font(26, bold=True),
+        "title": _load_font(28, bold=True),
         "date": _load_font(21, bold=True),
-        "badge": _load_font(16, bold=True),
-        "meta": _load_font(18, bold=False),
+        "badge": _load_font(15, bold=True),
+        "meta": _load_font(19, bold=False),
         "group": _load_font(34, bold=True),
-        "grid_group": _load_font(24, bold=True),
-        "grid_total": _load_font(20, bold=True),
-        "grid_iv": _load_font(19, bold=True),
+        "grid_group": _load_font(22, bold=True),
+        "grid_iv": _load_font(17, bold=True),
         "iv": _load_font(24, bold=True),
         "iv_dur": _load_font(18, bold=True),
         "empty": _load_font(21, bold=True),
@@ -243,6 +247,11 @@ def _build_fonts_and_palette():
         "tomorrow_text": (254, 194, 124, 255),
         "row_bg": (23, 34, 56, 220),
         "row_border": (58, 84, 128, 165),
+        "past_bg": (18, 26, 42, 185),
+        "past_border": (44, 62, 92, 130),
+        "past_text": (122, 138, 164, 255),
+        "active_bg": (92, 24, 34, 238),
+        "active_border": (240, 74, 98, 245),
         "pill_bg": (32, 48, 76, 230),
         "row_dot": (110, 178, 255, 255),
         "changed_bg": (74, 41, 12, 235),
@@ -264,11 +273,12 @@ def _draw_title_box(
     pad_x: int,
     top_y: int,
     title_txt: str,
-    right_meta: str | None,
+    left_meta: str | None = None,
+    right_meta: str | None = None,
     fonts: dict[str, ImageFont.ImageFont],
     palette: dict[str, tuple[int, int, int, int]],
 ) -> int:
-    box_h = 64
+    box_h = 70
     box_bottom = top_y + box_h
     _draw_rounded_box(
         draw,
@@ -284,8 +294,28 @@ def _draw_title_box(
     snow_gap = 14.0
     text_y = top_y + (box_h - th) // 2 - 1
 
+    if left_meta:
+        lw, lh = _text_size(draw, left_meta, fonts["meta"])
+        draw.text((pad_x + 26, top_y + (box_h - lh) // 2 - 1), left_meta, font=fonts["meta"], fill=palette["muted"])
+
     if right_meta:
-        start_x = pad_x + 24
+        mw, mh = _text_size(draw, right_meta, fonts["date"])
+        pill_w = mw + 28
+        pill_h = 42
+        px1 = width - pad_x - 22 - pill_w
+        py1 = top_y + (box_h - pill_h) // 2
+        _draw_rounded_box(
+            draw,
+            (px1, py1, px1 + pill_w, py1 + pill_h),
+            radius=11,
+            fill=palette["accent_bg"],
+            outline=palette["accent_border"],
+            width=1,
+        )
+        draw.text((px1 + 14, py1 + (pill_h - mh) // 2 - 1), right_meta, font=fonts["date"], fill=palette["title"])
+
+        total_title_w = tw + snow_gap + snow_r * 2
+        start_x = (width - total_title_w) // 2
         draw.text((start_x, text_y), title_txt, font=fonts["title"], fill=palette["title"])
         _draw_detailed_snowflake(
             draw,
@@ -295,20 +325,6 @@ def _draw_title_box(
             (135, 216, 255, 245),
             width=2,
         )
-        mw, mh = _text_size(draw, right_meta, fonts["meta"])
-        pill_w = mw + 24
-        pill_h = 38
-        px1 = width - pad_x - 20 - pill_w
-        py1 = top_y + (box_h - pill_h) // 2
-        _draw_rounded_box(
-            draw,
-            (px1, py1, px1 + pill_w, py1 + pill_h),
-            radius=10,
-            fill=palette["accent_bg"],
-            outline=palette["accent_border"],
-            width=1,
-        )
-        draw.text((px1 + 12, py1 + (pill_h - mh) // 2 - 1), right_meta, font=fonts["meta"], fill=palette["title"])
     else:
         total_content_w = tw + snow_gap + snow_r * 2
         start_x = pad_x + max(20, ((width - pad_x * 2) - total_content_w) // 2)
@@ -322,7 +338,7 @@ def _draw_title_box(
             width=2,
         )
 
-    return box_bottom + 18
+    return box_bottom + 24
 
 
 def _draw_day_section(
@@ -405,23 +421,6 @@ def _draw_day_section(
         fill=palette["tomorrow_text"] if is_tomorrow else palette["title"],
     )
 
-    if is_tomorrow:
-        badge_txt = "ЗАВТРА"
-        bw, bh = _text_size(draw, badge_txt, fonts["badge"])
-        badge_w = bw + 18
-        badge_h = 28
-        bx = date_pill_x - badge_w - 10
-        by = date_pill_y + (date_pill_h - badge_h) // 2
-        _draw_rounded_box(
-            draw,
-            (bx, by, bx + badge_w, by + badge_h),
-            radius=9,
-            fill=palette["tomorrow_bg"],
-            outline=palette["tomorrow_border"],
-            width=1,
-        )
-        draw.text((bx + 9, by + (badge_h - bh) // 2 - 1), badge_txt, font=fonts["badge"], fill=palette["tomorrow_text"])
-
     upd_clean = (updated_at or "").strip()
     meta_txt = f"Інформація станом на: {upd_clean}" if upd_clean else "Інформація станом на"
     draw.text((inner_x, hy + grp_box_h + 6), meta_txt, font=fonts["meta"], fill=palette["muted"])
@@ -444,14 +443,7 @@ def _draw_day_section(
                 outline=palette["changed_border"] if is_changed else palette["row_border"],
                 width=1,
             )
-
-            dot_r = 5
-            dot_cx = inner_x + 18
-            dot_cy = iy + row_h // 2
-            draw.ellipse(
-                (dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r),
-                fill=palette["changed_border"] if is_changed else palette["row_dot"],
-            )
+            draw.ellipse((inner_x + 13, iy + row_h // 2 - 5, inner_x + 23, iy + row_h // 2 + 5), fill=palette["changed_border"] if is_changed else palette["row_dot"])
 
             iw, ih = _text_size(draw, label, fonts["iv"])
             draw.text((inner_x + 36, iy + (row_h - ih) // 2 - 1), label, font=fonts["iv"], fill=palette["text"])
@@ -499,7 +491,7 @@ def _draw_day_section(
             outline=palette["ok_border"],
             width=1,
         )
-        empty_txt = "✓  Відключень не заплановано"
+        empty_txt = "✓  Електроенергія є"
         ew, eh = _text_size(draw, empty_txt, fonts["empty"])
         draw.text((inner_x + 18, iy + (row_h - eh) // 2 - 1), empty_txt, font=fonts["empty"], fill=palette["ok_text"])
         iy += row_h + row_gap
@@ -558,7 +550,7 @@ def render_simple_group_card(
     items_count = max(1, len(clean_intervals))
     intervals_h = items_count * 56 + (items_count - 1) * 10
     card_h = 20 + 64 + 16 + intervals_h + 16 + 56 + 20
-    total_h = pad_y + 82 + card_h + 28 + pad_y
+    total_h = pad_y + 88 + card_h + 28 + pad_y
 
     fonts, palette = _build_fonts_and_palette()
     canvas = _build_winter_canvas(width, total_h)
@@ -606,7 +598,7 @@ def render_combined_group_card(group: str, days_entries: list[dict]) -> bytes:
     pad_y = 28
     fonts, palette = _build_fonts_and_palette()
 
-    est_h = pad_y + 96
+    est_h = pad_y + 104
     for entry in entries:
         ivs = [x.strip() for x in (entry.get("intervals") or []) if _format_interval_label(x)]
         cnt = max(1, len(ivs))
@@ -651,65 +643,87 @@ def render_combined_group_card(group: str, days_entries: list[dict]) -> bytes:
     return out.getvalue()
 
 
+def _extract_hhmm(updated_at: str, now_kyiv: datetime) -> str:
+    s = (updated_at or "").strip()
+    m = re.search(r"(\d{1,2}:\d{2})", s)
+    if m:
+        parts = m.group(1).split(":")
+        return f"{int(parts[0]):02d}:{parts[1]}"
+    return now_kyiv.strftime("%H:%M")
+
+
 def render_all_groups_card(
     groups_data: list[dict],
     date_str: str,
     updated_at: str = "",
-    cols: int = 3,
+    now_kyiv: datetime | None = None,
+    cols: int = 6,
 ) -> bytes:
     items = [g for g in (groups_data or []) if isinstance(g, dict) and g.get("group")]
     if not items:
         raise ValueError("groups_data is empty")
 
-    items.sort(key=lambda g: tuple(int(p) for p in str(g["group"]).split(".") if p.isdigit()))
+    order_map = {g: i for i, g in enumerate(ALL_GROUPS_ORDER)}
+    items.sort(
+        key=lambda g: (
+            order_map.get(str(g["group"]).strip(), 999),
+            tuple(int(p) for p in str(g["group"]).split(".") if p.isdigit()),
+        )
+    )
 
-    cols = max(1, min(3, cols))
+    now_dt = now_kyiv or datetime.now(KYIV_TZ)
+    now_mins = now_dt.hour * 60 + now_dt.minute
+    today_str = now_dt.strftime("%d.%m.%Y")
+    is_today = (date_str or "").strip() == today_str
+    is_past_day = False
+    try:
+        d_obj = datetime.strptime(date_str, "%d.%m.%Y").date()
+        is_past_day = d_obj < now_dt.date()
+    except Exception:
+        pass
+
+    cols = max(1, min(6, cols))
     rows_count = max(1, math.ceil(len(items) / cols))
 
-    width = 1480
-    pad_x = 32
-    pad_y = 28
-    gap = 20
-    col_w = (width - pad_x * 2 - gap * (cols - 1)) // cols
+    width = 1600
+    pad_x = 34
+    pad_y = 30
+    gap_x = 18
+    gap_y = 20
+    col_w = (width - pad_x * 2 - gap_x * (cols - 1)) // cols
 
     fonts, palette = _build_fonts_and_palette()
 
     row_heights = []
     for r in range(rows_count):
-        max_h = 150
+        max_h = 136
         for c in range(cols):
             idx = r * cols + c
             if idx >= len(items):
                 continue
             ivs = [x.strip() for x in (items[idx].get("intervals") or []) if _format_interval_label(x)]
             cnt = max(1, len(ivs))
-            cell_h = 20 + 46 + 14 + cnt * 42 + (cnt - 1) * 8 + 36
+            cell_h = 16 + 44 + 16 + cnt * 44 + (cnt - 1) * 8 + 18
             max_h = max(max_h, cell_h)
         row_heights.append(max_h)
 
-    upd_clean = (updated_at or "").strip()
-    meta_h = 44
-    total_h = pad_y + 82 + meta_h + sum(row_heights) + gap * max(0, rows_count - 1) + 46 + pad_y
+    hhmm = _extract_hhmm(updated_at, now_dt)
+    total_h = pad_y + 94 + sum(row_heights) + gap_y * max(0, rows_count - 1) + pad_y
     canvas = _build_winter_canvas(width, total_h)
     overlay = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    meta_right = (date_str or "").strip() or "—"
     cur_y = _draw_title_box(
         draw,
         width=width,
         pad_x=pad_x,
         top_y=pad_y,
         title_txt="Графік погодинних відключень · Усі групи",
-        right_meta=meta_right,
+        left_meta=f"Оновлено: {hhmm}",
+        right_meta=(date_str or "").strip() or "—",
         fonts=fonts,
         palette=palette,
     )
-
-    meta_txt = f"Дані станом на: {upd_clean}" if upd_clean else "Дані станом на"
-    mw, mh = _text_size(draw, meta_txt, fonts["meta"])
-    draw.text((pad_x + 8, cur_y - 10 + (32 - mh) // 2), meta_txt, font=fonts["meta"], fill=palette["muted"])
-    cur_y += meta_h
 
     for r, rh in enumerate(row_heights):
         for c in range(cols):
@@ -717,63 +731,102 @@ def render_all_groups_card(
             if idx >= len(items):
                 continue
             entry = items[idx]
-            x0 = pad_x + c * (col_w + gap)
+            x0 = pad_x + c * (col_w + gap_x)
             x1 = x0 + col_w
             y0 = cur_y
             y1 = y0 + rh
 
-            _draw_rounded_box(draw, (x0, y0, x1, y1), radius=18, fill=palette["card_bg"], outline=palette["border"], width=1)
+            _draw_rounded_box(
+                draw,
+                (x0, y0, x1, y1),
+                radius=18,
+                fill=palette["card_bg"],
+                outline=palette["border"],
+                width=1,
+            )
 
             grp_lbl = f"Група {entry['group']}"
             gw, gh = _text_size(draw, grp_lbl, fonts["grid_group"])
+            grp_w = min(col_w - 28, gw + 24)
             _draw_rounded_box(
                 draw,
-                (x0 + 18, y0 + 16, x0 + 18 + gw + 22, y0 + 16 + gh + 10),
+                (x0 + 14, y0 + 16, x0 + 14 + grp_w, y0 + 16 + gh + 10),
                 radius=10,
                 fill=palette["group_bg"],
                 outline=palette["group_border"],
                 width=1,
             )
-            draw.text((x0 + 29, y0 + 20), grp_lbl, font=fonts["grid_group"], fill=palette["group_text"])
+            draw.text((x0 + 26, y0 + 20), grp_lbl, font=fonts["grid_group"], fill=palette["group_text"])
 
             clean_ivs = [x.strip() for x in (entry.get("intervals") or []) if _format_interval_label(x)]
             changed_set = {_format_interval_label(x) for x in (entry.get("changed_intervals") or [])}
-            total_txt = _calc_total_duration_text(clean_ivs)
-            tw, _ = _text_size(draw, total_txt, fonts["grid_total"])
-            draw.text((x1 - 20 - tw, y0 + 23), total_txt, font=fonts["grid_total"], fill=palette["accent_text"])
 
             iy = y0 + 72
             if clean_ivs:
                 for iv in clean_ivs:
                     lbl = _format_interval_label(iv)
+                    b = _parse_bounds(iv)
                     is_chg = lbl in changed_set
+                    is_active = bool(is_today and b and b[0] <= now_mins < b[1])
+                    is_past = bool(is_past_day or (is_today and b and b[1] <= now_mins))
+
+                    if is_active:
+                        r_fill, r_border, dot_col, txt_col = (
+                            palette["active_bg"],
+                            palette["active_border"],
+                            (255, 130, 148, 255),
+                            (255, 240, 243, 255),
+                        )
+                    elif is_chg:
+                        r_fill, r_border, dot_col, txt_col = (
+                            palette["changed_bg"],
+                            palette["changed_border"],
+                            palette["changed_border"],
+                            palette["changed_text"],
+                        )
+                    elif is_past:
+                        r_fill, r_border, dot_col, txt_col = (
+                            palette["past_bg"],
+                            palette["past_border"],
+                            (96, 118, 152, 200),
+                            palette["past_text"],
+                        )
+                    else:
+                        r_fill, r_border, dot_col, txt_col = (
+                            palette["row_bg"],
+                            palette["row_border"],
+                            palette["row_dot"],
+                            palette["text"],
+                        )
+
                     _draw_rounded_box(
                         draw,
-                        (x0 + 18, iy, x1 - 18, iy + 42),
+                        (x0 + 14, iy, x1 - 14, iy + 44),
                         radius=10,
-                        fill=palette["changed_bg"] if is_chg else palette["row_bg"],
-                        outline=palette["changed_border"] if is_chg else palette["row_border"],
+                        fill=r_fill,
+                        outline=r_border,
                         width=1,
                     )
-                    draw.ellipse((x0 + 30, iy + 16, x0 + 40, iy + 26), fill=palette["changed_border"] if is_chg else palette["row_dot"])
+                    draw.ellipse((x0 + 24, iy + 17, x0 + 32, iy + 25), fill=dot_col)
                     iw, ih = _text_size(draw, lbl, fonts["grid_iv"])
-                    draw.text((x0 + 50, iy + (42 - ih) // 2 - 1), lbl, font=fonts["grid_iv"], fill=palette["text"])
+                    draw.text((x0 + 40, iy + (44 - ih) // 2 - 1), lbl, font=fonts["grid_iv"], fill=txt_col)
 
-                    if is_chg:
-                        b_txt = "Змінено"
-                        bw, _ = _text_size(draw, b_txt, fonts["badge"])
-                        bx0 = max(x0 + 50 + iw + 10, x1 - 28 - bw - 14)
-                        _draw_rounded_box(draw, (bx0, iy + 8, bx0 + bw + 14, iy + 34), radius=7, fill=palette["changed_border"])
-                        draw.text((bx0 + 7, iy + 12), b_txt, font=fonts["badge"], fill=(12, 18, 30, 255))
-
-                    iy += 50
+                    iy += 52
             else:
-                _draw_rounded_box(draw, (x0 + 18, iy, x1 - 18, iy + 42), radius=10, fill=palette["ok_bg"], outline=palette["ok_border"], width=1)
-                e_txt = "✓  Відключень не заплановано"
-                _, eh = _text_size(draw, e_txt, fonts["grid_iv"])
-                draw.text((x0 + 30, iy + (42 - eh) // 2 - 1), e_txt, font=fonts["grid_iv"], fill=palette["ok_text"])
+                _draw_rounded_box(
+                    draw,
+                    (x0 + 14, iy, x1 - 14, iy + 44),
+                    radius=10,
+                    fill=palette["ok_bg"],
+                    outline=palette["ok_border"],
+                    width=1,
+                )
+                e_txt = "✓ Електроенергія є"
+                ew, eh = _text_size(draw, e_txt, fonts["grid_iv"])
+                ex = x0 + 14 + max(10, ((col_w - 28) - ew) // 2)
+                draw.text((ex, iy + (44 - eh) // 2 - 1), e_txt, font=fonts["grid_iv"], fill=palette["ok_text"])
 
-        cur_y += rh + gap
+        cur_y += rh + gap_y
 
     final_img = Image.alpha_composite(canvas, overlay).convert("RGB")
     out = io.BytesIO()

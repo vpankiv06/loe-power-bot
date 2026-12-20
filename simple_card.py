@@ -245,12 +245,10 @@ def _build_fonts_and_palette():
         "tomorrow_bg": (84, 46, 14, 242),
         "tomorrow_border": (236, 136, 22, 242),
         "tomorrow_text": (255, 202, 136, 255),
-        # Легке червоне підсвічування для годин відключень
         "outage_bg": (78, 26, 36, 225),
         "outage_border": (214, 82, 102, 220),
         "outage_dot": (238, 112, 132, 245),
         "pill_bg": (58, 26, 36, 230),
-        # Зелене підсвічування для «Електроенергія є»
         "ok_bg": (20, 58, 45, 240),
         "ok_border": (46, 172, 108, 235),
         "ok_text": (106, 238, 156, 255),
@@ -258,6 +256,17 @@ def _build_fonts_and_palette():
         "total_border": (92, 156, 248, 225),
     }
     return fonts, palette
+
+
+def _is_tomorrow_date_str(date_str: str, now_kyiv: datetime) -> bool:
+    s = (date_str or "").strip()
+    if not s:
+        return False
+    try:
+        d_obj = datetime.strptime(s, "%d.%m.%Y").date()
+        return d_obj == (now_kyiv.date() + timedelta(days=1))
+    except Exception:
+        return False
 
 
 def _draw_title_box(
@@ -269,18 +278,20 @@ def _draw_title_box(
     title_txt: str,
     left_meta: str | None = None,
     right_meta: str | None = None,
+    right_style: str = "default",
     fonts: dict[str, ImageFont.ImageFont],
     palette: dict[str, tuple[int, int, int, int]],
 ) -> int:
     box_h = 70
     box_bottom = top_y + box_h
+    is_tmr_right = right_style == "tomorrow"
     _draw_rounded_box(
         draw,
         (pad_x, top_y, width - pad_x, box_bottom),
         radius=18,
         fill=palette["header_bg"],
-        outline=palette["border"],
-        width=1,
+        outline=palette["tomorrow_border"] if is_tmr_right else palette["border"],
+        width=2 if is_tmr_right else 1,
     )
 
     tw, th = _text_size(draw, title_txt, fonts["title"])
@@ -322,11 +333,16 @@ def _draw_title_box(
             draw,
             (px1, py1, px1 + pill_w, py1 + pill_h),
             radius=11,
-            fill=palette["accent_bg"],
-            outline=palette["accent_border"],
-            width=1,
+            fill=palette["tomorrow_bg"] if is_tmr_right else palette["accent_bg"],
+            outline=palette["tomorrow_border"] if is_tmr_right else palette["accent_border"],
+            width=2 if is_tmr_right else 1,
         )
-        draw.text((px1 + 14, py1 + (pill_h - mh) // 2 - 1), right_meta, font=fonts["date"], fill=palette["title"])
+        draw.text(
+            (px1 + 14, py1 + (pill_h - mh) // 2 - 1),
+            right_meta,
+            font=fonts["date"],
+            fill=palette["tomorrow_text"] if is_tmr_right else palette["title"],
+        )
         right_pill_left = px1 - 16
 
     total_title_w = tw + snow_gap + snow_r * 2
@@ -702,6 +718,10 @@ def render_all_groups_card(
         row_heights.append(max_h)
 
     hhmm = _extract_hhmm(updated_at, now_dt)
+    clean_date = (date_str or "").strip() or "—"
+    is_tmr = _is_tomorrow_date_str(clean_date, now_dt)
+    right_label = f"ЗАВТРА · {clean_date}" if is_tmr else clean_date
+
     total_h = pad_y + 94 + sum(row_heights) + gap_y * max(0, rows_count - 1) + pad_y
     canvas = _build_winter_canvas(width, total_h)
     overlay = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
@@ -714,7 +734,8 @@ def render_all_groups_card(
         top_y=pad_y,
         title_txt="Графік погодинних відключень · Усі групи",
         left_meta=f"Дані станом на: {hhmm}",
-        right_meta=(date_str or "").strip() or "—",
+        right_meta=right_label,
+        right_style="tomorrow" if is_tmr else "default",
         fonts=fonts,
         palette=palette,
     )
@@ -737,7 +758,7 @@ def render_all_groups_card(
                 (x0, y0, x1, y1),
                 radius=18,
                 fill=palette["card_bg"],
-                outline=palette["border"],
+                outline=palette["tomorrow_border"] if is_tmr else palette["border"],
                 width=1,
             )
 

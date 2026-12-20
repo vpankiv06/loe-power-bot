@@ -15,6 +15,11 @@ from google.genai import types
 
 from simple_card import render_combined_group_card, render_simple_group_card
 
+try:
+    from simple_card import render_all_groups_card
+except ImportError:
+    render_all_groups_card = None
+
 LOE_URL = "https://poweron.loe.lviv.ua/"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -465,6 +470,44 @@ def upload_full_gpv_and_get_file_id(
         return None
 
 
+def _render_simple_card_safe(
+    group: str,
+    date_str: str,
+    intervals: list[str],
+    updated_at: str = "",
+    is_tomorrow: bool = False,
+    changed_intervals: list[str] | set[str] | None = None,
+) -> bytes:
+    try:
+        return render_simple_group_card(
+            group=group,
+            date_str=date_str,
+            intervals=intervals,
+            updated_at=updated_at,
+            is_tomorrow=is_tomorrow,
+            changed_intervals=changed_intervals,
+        )
+    except TypeError:
+        return render_simple_group_card(
+            group=group,
+            date_str=date_str,
+            intervals=intervals,
+            updated_at=updated_at,
+            is_tomorrow=is_tomorrow,
+        )
+
+
+def _render_combined_card_safe(group: str, days_entries: list[dict]) -> bytes:
+    try:
+        return render_combined_group_card(group=group, days_entries=days_entries)
+    except TypeError:
+        stripped = [
+            {k: v for k, v in entry.items() if k != "changed_intervals"}
+            for entry in days_entries
+        ]
+        return render_combined_group_card(group=group, days_entries=stripped)
+
+
 def send_simple_group_card(
     chat_id: str,
     group: str,
@@ -472,6 +515,7 @@ def send_simple_group_card(
     intervals: list[str],
     updated_at: str = "",
     is_tomorrow: bool = False,
+    changed_intervals: list[str] | set[str] | None = None,
     caption: str = "",
     cached_file_id: str | None = None,
 ) -> str | None:
@@ -486,12 +530,13 @@ def send_simple_group_card(
             if resp.ok and resp.json().get("ok"):
                 return cached_file_id
 
-        card_png = render_simple_group_card(
+        card_png = _render_simple_card_safe(
             group=group,
             date_str=date_str,
             intervals=intervals,
             updated_at=updated_at,
             is_tomorrow=is_tomorrow,
+            changed_intervals=changed_intervals,
         )
         data = {"chat_id": str(chat_id)}
         if caption:
@@ -679,6 +724,7 @@ def main():
     card_date_by_group: dict[str, str] = {}
     card_updated_by_group: dict[str, str] = {}
     card_updated_by_group_date: dict[tuple[str, str], str] = {}
+    changed_intervals_by_group_date: dict[tuple[str, str], list[str]] = {}
 
     for item in analysis.groups:
         g = item.group
@@ -721,6 +767,7 @@ def main():
             upd_inline = f" · оновлено о {t_only}" if t_only else ""
 
             if d.date not in prev_group_days:
+                changed_intervals_by_group_date[(g, d.date)] = []
                 title = (
                     f"📅 З'явився графік на завтра ({d.date}) — група {g}"
                     if d.date == tomorrow_str
@@ -731,11 +778,16 @@ def main():
                 )
             elif prev_group_days[d.date] != curr_intervals:
                 old_intervals = prev_group_days[d.date]
+                changed_intervals_by_group_date[(g, d.date)] = sorted(
+                    set(curr_intervals) - set(old_intervals)
+                )
                 group_events.append(
                     f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag}{upd_inline}\n"
                     f"❌ Було: {format_intervals_inline(old_intervals)}\n"
                     f"✅ Стало: {format_intervals_inline(curr_intervals)}"
                 )
+            else:
+                changed_intervals_by_group_date[(g, d.date)] = []
 
         new_state[g] = curr_group_days
         schedules_for_kv[g] = format_full_group_message(g, valid_days, today_str, tomorrow_str)
@@ -765,21 +817,24 @@ def main():
                 is_tmr = d_str == tomorrow_str
                 d_intervals = g_days.get(d_str, [])
                 d_upd = card_updated_by_group_date.get((g, d_str), default_upd)
+                d_changed = changed_intervals_by_group_date.get((g, d_str), [])
                 combined_entries.append(
                     {
                         "date_str": d_str,
                         "intervals": d_intervals,
                         "updated_at": d_upd,
                         "is_tomorrow": is_tmr,
+                        "changed_intervals": d_changed,
                     }
                 )
                 try:
-                    card_png = render_simple_group_card(
+                    card_png = _render_simple_card_safe(
                         group=g,
                         date_str=d_str,
                         intervals=d_intervals,
                         updated_at=d_upd,
                         is_tomorrow=is_tmr,
+                        changed_intervals=d_changed,
                     )
                     fid = upload_full_gpv_and_get_file_id(
                         chat_id=upload_chat_id,
@@ -796,7 +851,7 @@ def main():
 
             if combined_entries:
                 try:
-                    combined_png = render_combined_group_card(group=g, days_entries=combined_entries)
+                    combined_png = _render_combined_card_safe(group=g, days_entries=combined_entries)
                     comb_fid = upload_full_gpv_and_get_file_id(
                         chat_id=upload_chat_id,
                         image_bytes=combined_png,
@@ -808,6 +863,36 @@ def main():
                         card_file_ids[f"{g}|both"] = comb_fid
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити об'єднану картку для групи {g}: {str(e)[:120]}")
+
+        if render_all_groups_card is not None and new_state:
+            all_groups_payload = []
+            for g in sorted(new_state.keys(), key=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit())):
+                ivs = new_state.get(g, {}).get(today_str, [])
+                all_groups_payload.append(
+                    {
+                        "group": g,
+                        "intervals": ivs,
+                        "changed_intervals": changed_intervals_by_group_date.get((g, today_str), []),
+                    }
+                )
+            if all_groups_payload:
+                try:
+                    all_png = render_all_groups_card(
+                        groups_data=all_groups_payload,
+                        date_str=today_str,
+                        updated_at=synced_stamp,
+                    )
+                    all_fid = upload_full_gpv_and_get_file_id(
+                        chat_id=upload_chat_id,
+                        image_bytes=all_png,
+                        filename=f"card_all_{today_str.replace('.', '_')}.png",
+                        caption=f"Card ALL {today_str}",
+                        delete_after=True,
+                    )
+                    if all_fid:
+                        card_file_ids[f"all|{today_str}"] = all_fid
+                except Exception as e:
+                    print(f"Не вдалося згенерувати/завантажити загальну картку: {str(e)[:120]}")
 
     session_file_ids: dict[str, str] = {}
     sent_cards = 0
@@ -834,11 +919,17 @@ def main():
                         (g, group_date),
                         card_updated_by_group.get(g, synced_stamp),
                     )
-                    cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}"
+                    group_changed = changed_intervals_by_group_date.get((g, group_date), [])
+                    chg_hash = hashlib.sha256(",".join(sorted(group_changed)).encode("utf-8")).hexdigest()[:8]
+                    cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}:{chg_hash}"
                     pre_fid = (
-                        card_file_ids.get(f"{g}|{group_date}")
-                        or card_file_ids.get(g)
-                        or session_file_ids.get(cache_key)
+                        session_file_ids.get(cache_key)
+                        if group_changed
+                        else (
+                            card_file_ids.get(f"{g}|{group_date}")
+                            or card_file_ids.get(g)
+                            or session_file_ids.get(cache_key)
+                        )
                     )
                     fid = send_simple_group_card(
                         chat_id=chat_id,
@@ -847,13 +938,15 @@ def main():
                         intervals=group_intervals,
                         updated_at=group_upd,
                         is_tomorrow=is_tmr,
+                        changed_intervals=group_changed,
                         caption=f"🖼️ Група {g} · дата {group_date} ({synced_stamp})",
                         cached_file_id=pre_fid,
                     )
                     if fid:
                         session_file_ids[cache_key] = fid
-                        card_file_ids[f"{g}|{group_date}"] = fid
-                        card_file_ids[g] = fid
+                        if not group_changed:
+                            card_file_ids[f"{g}|{group_date}"] = fid
+                            card_file_ids[g] = fid
                         sent_cards += 1
                     add_log(
                         event_logs,

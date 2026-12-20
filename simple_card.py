@@ -711,7 +711,7 @@ def render_all_groups_card(
     for r in range(rows_count):
         max_h = 136
         for c in range(cols):
-            idx = r * cols + c
+            idx = c * rows_count + r
             if idx >= len(items):
                 continue
             ivs = [x.strip() for x in (items[idx].get("intervals") or []) if _format_interval_label(x)]
@@ -740,7 +740,7 @@ def render_all_groups_card(
 
     for r, rh in enumerate(row_heights):
         for c in range(cols):
-            idx = r * cols + c
+            idx = c * rows_count + r
             if idx >= len(items):
                 continue
             entry = items[idx]

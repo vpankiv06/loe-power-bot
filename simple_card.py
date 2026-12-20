@@ -200,10 +200,10 @@ def _build_winter_canvas(width: int, height: int) -> Image.Image:
         (66, 68, 22, (110, 156, 214, 110), 2),
         (width // 2, 30, 15, (124, 174, 232, 95), 2),
         (width - 68, 84, 26, (110, 156, 214, 115), 2),
-        (56, 220, 28, (96, 140, 198, 95), 2),
-        (width - 56, 340, 20, (110, 156, 214, 95), 2),
-        (62, height - 230, 22, (110, 156, 214, 95), 2),
-        (width - 64, height - 210, 24, (110, 156, 214, 100), 2),
+        (56, int(height * 0.30), 28, (96, 140, 198, 95), 2),
+        (width - 56, int(height * 0.45), 20, (110, 156, 214, 95), 2),
+        (62, max(120, height - 230), 22, (110, 156, 214, 95), 2),
+        (width - 64, max(120, height - 210), 24, (110, 156, 214, 100), 2),
     ]
     for sx, sy, sr, scol, sw in snowflakes:
         if 0 < sy < height - 40:
@@ -689,6 +689,22 @@ def _extract_hhmm(updated_at: str, now_kyiv: datetime) -> str:
     return now_kyiv.strftime("%H:%M")
 
 
+def _resolve_grid_layout(items_count: int, max_intervals: int, requested_cols: int) -> tuple[int, int, int, int, int]:
+    """Повертає (cols, row_h_pill, row_gap_pill, iv_max_font, ok_max_font)."""
+    if requested_cols == 6 and max_intervals >= 4 and items_count <= 12:
+        cols = 4
+    else:
+        cols = max(1, min(6, requested_cols))
+
+    if max_intervals >= 5:
+        return cols, 40, 7, 20, 19
+    if max_intervals >= 4:
+        return cols, 46, 8, 23, 21
+    if max_intervals == 3:
+        return cols, 50, 9, 24, 21
+    return cols, 56, 10, 25, 22
+
+
 def render_all_groups_card(
     groups_data: list[dict],
     date_str: str,
@@ -709,32 +725,41 @@ def render_all_groups_card(
     )
 
     now_dt = now_kyiv or datetime.now(KYIV_TZ)
-    cols = max(1, min(6, cols))
+    parsed_intervals = [
+        [x.strip() for x in (entry.get("intervals") or []) if _format_interval_label(x)]
+        for entry in items
+    ]
+    max_intervals = max((len(ivs) for ivs in parsed_intervals), default=0)
+
+    cols, row_h_pill, row_gap_pill, iv_max_font, ok_max_font = _resolve_grid_layout(
+        items_count=len(items),
+        max_intervals=max_intervals,
+        requested_cols=cols,
+    )
     rows_count = max(1, math.ceil(len(items) / cols))
 
     width = 1920
     pad_x = 28
     pad_y = 26
-    gap_x = 14
-    gap_y = 16
+    gap_x = 14 if cols == 6 else 18
+    gap_y = 16 if rows_count <= 2 else 14
     col_w = (width - pad_x * 2 - gap_x * (cols - 1)) // cols
 
     fonts, palette = _build_fonts_and_palette()
 
-    row_h_pill = 56
-    row_gap_pill = 10
-    header_h = 64
+    header_h = 64 if max_intervals < 5 else 58
+    grp_box_h = 46 if max_intervals < 5 else 42
+    grp_max_font = 30 if cols == 6 else 32
 
     row_heights = []
     for r in range(rows_count):
-        max_h = header_h + row_h_pill + 28
+        max_h = header_h + row_h_pill + 26
         for c in range(cols):
             idx = c * rows_count + r
             if idx >= len(items):
                 continue
-            ivs = [x.strip() for x in (items[idx].get("intervals") or []) if _format_interval_label(x)]
-            cnt = max(1, len(ivs))
-            cell_h = header_h + cnt * row_h_pill + max(0, cnt - 1) * row_gap_pill + 26
+            cnt = max(1, len(parsed_intervals[idx]))
+            cell_h = header_h + cnt * row_h_pill + max(0, cnt - 1) * row_gap_pill + 24
             max_h = max(max_h, cell_h)
         row_heights.append(max_h)
 
@@ -761,7 +786,7 @@ def render_all_groups_card(
         palette=palette,
     )
 
-    inner_pad = 12
+    inner_pad = 12 if cols == 6 else 16
     avail_pill_w = col_w - inner_pad * 2
 
     for r, rh in enumerate(row_heights):
@@ -770,12 +795,12 @@ def render_all_groups_card(
             if idx >= len(items):
                 continue
             entry = items[idx]
+            clean_ivs = parsed_intervals[idx]
+
             x0 = pad_x + c * (col_w + gap_x)
             x1 = x0 + col_w
             y0 = cur_y
             y1 = y0 + rh
-
-            clean_ivs = [x.strip() for x in (entry.get("intervals") or []) if _format_interval_label(x)]
 
             _draw_rounded_box(
                 draw,
@@ -787,9 +812,8 @@ def render_all_groups_card(
             )
 
             grp_lbl = f"Група {entry['group']}"
-            grp_font = _fit_font_size(draw, grp_lbl, avail_pill_w - 20, 30, 22, bold=True)
+            grp_font = _fit_font_size(draw, grp_lbl, avail_pill_w - 20, grp_max_font, 22, bold=True)
             gw, gh = _text_size(draw, grp_lbl, grp_font)
-            grp_box_h = 46
             _draw_rounded_box(
                 draw,
                 (x0 + inner_pad, y0 + 12, x1 - inner_pad, y0 + 12 + grp_box_h),
@@ -805,7 +829,7 @@ def render_all_groups_card(
                 fill=palette["group_text"],
             )
 
-            iy = y0 + header_h + 4
+            iy = y0 + header_h + 2
             if clean_ivs:
                 for iv in clean_ivs:
                     lbl = _format_interval_label(iv)
@@ -817,14 +841,14 @@ def render_all_groups_card(
                         outline=palette["outage_border"],
                         width=1,
                     )
-                    dot_r = 6
+                    dot_r = 5 if row_h_pill < 46 else 6
                     dot_x = x0 + inner_pad + 14
                     dot_y = iy + row_h_pill // 2
                     draw.ellipse(
                         (dot_x - dot_r, dot_y - dot_r, dot_x + dot_r, dot_y + dot_r),
                         fill=palette["outage_dot"],
                     )
-                    iv_font = _fit_font_size(draw, lbl, avail_pill_w - 42, 25, 19, bold=True)
+                    iv_font = _fit_font_size(draw, lbl, avail_pill_w - 42, iv_max_font, 17, bold=True)
                     iw, ih = _text_size(draw, lbl, iv_font)
                     text_area_x0 = dot_x + dot_r + 8
                     text_area_w = (x1 - inner_pad) - text_area_x0
@@ -845,7 +869,7 @@ def render_all_groups_card(
                     width=1,
                 )
                 e_txt = "✓ Світло є"
-                ok_font = _fit_font_size(draw, e_txt, avail_pill_w - 16, 25, 19, bold=True)
+                ok_font = _fit_font_size(draw, e_txt, avail_pill_w - 16, ok_max_font, 17, bold=True)
                 ew, eh = _text_size(draw, e_txt, ok_font)
                 draw.text(
                     (x0 + inner_pad + (avail_pill_w - ew) // 2, iy + (row_h_pill - eh) // 2 - 1),

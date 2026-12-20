@@ -28,6 +28,15 @@ GPV_UPLOAD_CHAT_ID = os.environ.get("GPV_UPLOAD_CHAT_ID", "").strip()
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 MAX_LOG_ENTRIES = 100
 
+ALL_GROUPS_ORDER = [
+    "1.1", "1.2",
+    "2.1", "2.2",
+    "3.1", "3.2",
+    "4.1", "4.2",
+    "5.1", "5.2",
+    "6.1", "6.2",
+]
+
 
 class LogEntry(BaseModel):
     ts: str
@@ -456,6 +465,28 @@ def _render_combined_card_safe(group: str, days_entries: list[dict]) -> bytes:
         return render_combined_group_card(group=group, days_entries=stripped)
 
 
+def _render_all_groups_card_safe(
+    groups_data: list[dict],
+    date_str: str,
+    updated_at: str,
+    now_kyiv: datetime,
+) -> bytes:
+    assert render_all_groups_card is not None
+    try:
+        return render_all_groups_card(
+            groups_data=groups_data,
+            date_str=date_str,
+            updated_at=updated_at,
+            now_kyiv=now_kyiv,
+        )
+    except TypeError:
+        return render_all_groups_card(
+            groups_data=groups_data,
+            date_str=date_str,
+            updated_at=updated_at,
+        )
+
+
 def send_simple_group_card(
     chat_id: str,
     group: str,
@@ -520,7 +551,7 @@ def _upload_all_groups_cards(
     card_file_ids: dict[str, str],
     today_str: str,
     tomorrow_str: str,
-    synced_stamp: str,
+    now_kyiv: datetime,
     force_dates: set[str] | None = None,
     event_logs: list[dict] | None = None,
 ) -> None:
@@ -535,12 +566,12 @@ def _upload_all_groups_cards(
             )
         return
 
-    sorted_groups = sorted(
-        state_map.keys(),
-        key=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit()),
+    ordered_groups = [g for g in ALL_GROUPS_ORDER if g in state_map] + sorted(
+        g for g in state_map.keys() if g not in ALL_GROUPS_ORDER
     )
+
     dates_for_all = [today_str]
-    if any(tomorrow_str in (state_map.get(g) or {}) for g in sorted_groups):
+    if any(tomorrow_str in (state_map.get(g) or {}) for g in ordered_groups):
         dates_for_all.append(tomorrow_str)
 
     # Прибираємо застарілі ключі all|<дата>, щоб не тягнулися минулі дні
@@ -550,28 +581,33 @@ def _upload_all_groups_cards(
             if d_key not in dates_for_all:
                 del card_file_ids[k]
 
+    time_stamp = now_kyiv.strftime("%H:%M")
+
     for d_str in dates_for_all:
         if force_dates is not None and d_str not in force_dates:
             continue
+
         all_groups_payload = []
-        for g in sorted_groups:
+        for g in ordered_groups:
             g_days = state_map.get(g) or {}
-            if d_str not in g_days:
-                continue
+            intervals = g_days.get(d_str, []) if isinstance(g_days.get(d_str), list) else []
             all_groups_payload.append(
                 {
                     "group": g,
-                    "intervals": g_days.get(d_str, []),
+                    "intervals": intervals,
                     "changed_intervals": changed_intervals_by_group_date.get((g, d_str), []),
                 }
             )
+
         if not all_groups_payload:
             continue
+
         try:
-            all_png = render_all_groups_card(
+            all_png = _render_all_groups_card_safe(
                 groups_data=all_groups_payload,
                 date_str=d_str,
-                updated_at=synced_stamp,
+                updated_at=time_stamp,
+                now_kyiv=now_kyiv,
             )
             all_fid = upload_card_and_get_file_id(
                 chat_id=upload_chat_id,
@@ -672,7 +708,7 @@ def main():
                 card_file_ids=updated_card_ids,
                 today_str=today_str,
                 tomorrow_str=tomorrow_str,
-                synced_stamp=synced_stamp,
+                now_kyiv=now_kyiv,
                 force_dates=missing_all_dates,
                 event_logs=event_logs,
             )
@@ -902,7 +938,7 @@ def main():
             card_file_ids=card_file_ids,
             today_str=today_str,
             tomorrow_str=tomorrow_str,
-            synced_stamp=synced_stamp,
+            now_kyiv=now_kyiv,
             force_dates=None,
             event_logs=event_logs,
         )

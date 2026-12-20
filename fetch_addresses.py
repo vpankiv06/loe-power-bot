@@ -1,6 +1,7 @@
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -19,16 +20,29 @@ VALID_GROUPS = {
 }
 
 
-def get_json(url: str, retries: int = 4):
+def get_json(url: str, retries: int = 6):
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=HEADERS)
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < retries - 1:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    wait = max(5.0, float(retry_after))
+                except (TypeError, ValueError):
+                    wait = min(90.0, 5.0 * (2 ** attempt))
+                print(f"[429] Чекаємо {wait:.1f}с перед повтором...")
+                time.sleep(wait)
+                continue
+            if attempt == retries - 1:
+                raise
+            time.sleep(2.0 * (attempt + 1))
         except Exception:
             if attempt == retries - 1:
                 raise
-            time.sleep(1.5 * (attempt + 1))
+            time.sleep(2.0 * (attempt + 1))
 
 
 def extract_members(payload) -> list[dict]:
@@ -78,16 +92,18 @@ def collect_city_addresses(
     city_id: int,
     city_name: str,
     cache_dir: str = ".cache_loe",
-    delay: float = 0.2,
+    delay: float = 1.6,
 ) -> list[dict]:
     cache_path = Path(cache_dir) / f"city_{city_id}"
     cache_path.mkdir(parents=True, exist_ok=True)
+    failed_path = cache_path / "failed_streets.json"
 
     streets = fetch_streets(city_id)
     print(f"Вулиць знайдено: {len(streets)}")
 
     all_rows = []
     seen = set()
+    failed = []
 
     for idx, st in enumerate(streets, start=1):
         st_id = extract_id(st)
@@ -107,6 +123,7 @@ def collect_city_addresses(
                 )
             except Exception as exc:
                 print(f"[{idx}/{len(streets)}] WARN {st_name} ({st_id}): {exc}")
+                failed.append({"id": st_id, "name": st_name, "error": str(exc)})
                 continue
             time.sleep(delay)
 
@@ -133,11 +150,18 @@ def collect_city_addresses(
         if idx % 25 == 0 or idx == len(streets):
             print(f"[{idx}/{len(streets)}] Накопичено адрес: {len(all_rows)}")
 
+    failed_path.write_text(
+        json.dumps(failed, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    if failed:
+        print(f"Пропущено вулиць: {len(failed)} (див. {failed_path})")
+
     return all_rows
 
 
 if __name__ == "__main__":
-    rows = collect_city_addresses(city_id=65, city_name="Дрогобич")
+    rows = collect_city_addresses(city_id=65, city_name="Дрогобич", delay=1.6)
     Path("addresses.json").write_text(
         json.dumps(rows, ensure_ascii=False, indent=2),
         encoding="utf-8",

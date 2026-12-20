@@ -86,6 +86,27 @@ def add_log(
         del logs[:-MAX_LOG_ENTRIES]
 
 
+def _is_telegram_blocked_response(resp: requests.Response, body: dict | None = None) -> bool:
+    if resp.status_code == 403:
+        return True
+    if isinstance(body, dict):
+        if body.get("error_code") == 403:
+            return True
+        desc = str(body.get("description", "")).lower()
+        if "bot was blocked by the user" in desc or "user is deactivated" in desc or "forbidden" in desc:
+            return True
+    text_low = (resp.text or "").lower()
+    return "bot was blocked by the user" in text_low or "user is deactivated" in text_low
+
+
+def _safe_json(resp: requests.Response) -> dict:
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def parse_interval_bounds(iv: str) -> tuple[int, int, str, str] | None:
     m = re.match(r"^(\d{1,2}):(\d{2})\s*[–\-—]\s*(\d{1,2}):(\d{2})", iv.strip())
     if not m:
@@ -404,7 +425,10 @@ def upload_card_and_get_file_id(
             files={"photo": (filename, image_bytes, "image/png")},
             timeout=30,
         )
-        body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+        body = _safe_json(resp)
+        if _is_telegram_blocked_response(resp, body):
+            print(f"Чат {chat_id} заблокував бота (403) — пропускаємо upload без повторів.")
+            return None
         if not resp.ok or not body.get("ok"):
             err_code = body.get("error_code", resp.status_code)
             desc = body.get("description", resp.text[:160])
@@ -502,7 +526,7 @@ def send_simple_group_card(
     changed_intervals: list[str] | set[str] | None = None,
     caption: str = "",
     cached_file_id: str | None = None,
-) -> str | None:
+) -> tuple[str | None, bool]:
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     try:
         if cached_file_id:
@@ -511,8 +535,11 @@ def send_simple_group_card(
                 payload["caption"] = caption[:1024]
                 payload["parse_mode"] = "HTML"
             resp = requests.post(url, data=payload, timeout=20)
-            if resp.ok and resp.json().get("ok"):
-                return cached_file_id
+            body = _safe_json(resp)
+            if _is_telegram_blocked_response(resp, body):
+                return None, True
+            if resp.ok and body.get("ok"):
+                return cached_file_id, False
 
         card_png = _render_simple_card_safe(
             group=group,
@@ -533,20 +560,23 @@ def send_simple_group_card(
             files={"photo": (f"card_{group.replace('.', '_')}.png", card_png, "image/png")},
             timeout=30,
         )
+        body = _safe_json(resp)
+        if _is_telegram_blocked_response(resp, body):
+            return None, True
         if not resp.ok:
             print(f"Помилка sendPhoto для {chat_id} (група {group}): HTTP {resp.status_code} {resp.text[:160]}")
-            return cached_file_id
+            return None, False
 
-        res = resp.json()
-        if not res.get("ok"):
-            print(f"Telegram API відхилив фото для {chat_id}: {res}")
-            return cached_file_id
+        if not body.get("ok"):
+            print(f"Telegram API відхилив фото для {chat_id}: {body}")
+            return None, False
 
-        photos = res.get("result", {}).get("photo", [])
-        return photos[-1].get("file_id") if photos else cached_file_id
+        photos = body.get("result", {}).get("photo", [])
+        file_id = photos[-1].get("file_id") if photos else None
+        return file_id, False
     except Exception as e:
         print(f"Виняток при надсиланні спрощеної картки для {chat_id} (група {group}): {str(e)[:160]}")
-        return cached_file_id
+        return None, False
 
 
 def _upload_all_groups_cards(
@@ -948,6 +978,7 @@ def main():
         )
 
     session_file_ids: dict[str, str] = {}
+    blocked_chats: set[str] = set()
     sent_cards = 0
 
     if notifications_by_group:
@@ -960,11 +991,20 @@ def main():
             details=f"групи={','.join(sorted(notifications_by_group.keys()))}",
         )
         for chat_id, u_info in users.items():
-            subscribed = u_info.get("groups", [])
+            chat_id_str = str(chat_id)
+            if chat_id_str in blocked_chats:
+                continue
+            if isinstance(u_info, dict) and u_info.get("blocked") is True:
+                blocked_chats.add(chat_id_str)
+                continue
+
+            subscribed = u_info.get("groups", []) if isinstance(u_info, dict) else []
             changed_groups_for_user = [g for g in subscribed if g in notifications_by_group]
 
             if changed_groups_for_user:
                 for g in changed_groups_for_user:
+                    if chat_id_str in blocked_chats:
+                        break
                     group_date = card_date_by_group.get(g, today_str)
                     is_tmr = group_date == tomorrow_str
                     group_intervals = new_state.get(g, {}).get(group_date, [])
@@ -980,8 +1020,8 @@ def main():
                             or session_file_ids.get(cache_key)
                         )
                     )
-                    fid = send_simple_group_card(
-                        chat_id=chat_id,
+                    fid, is_blocked = send_simple_group_card(
+                        chat_id=chat_id_str,
                         group=g,
                         date_str=group_date,
                         intervals=group_intervals,
@@ -991,37 +1031,54 @@ def main():
                         caption=f"🖼️ Група {g} · дата {group_date} · станом на {synced_stamp}",
                         cached_file_id=pre_fid,
                     )
+                    if is_blocked:
+                        blocked_chats.add(chat_id_str)
+                        add_log(
+                            event_logs,
+                            "user_blocked",
+                            scope="user",
+                            level="WARN",
+                            user_id=chat_id_str,
+                            details=f"403 при відправці групи={g}",
+                        )
+                        print(f"Користувач {chat_id_str} заблокував бота (403) — пропускаємо без повторів.")
+                        break
+
                     if fid:
                         session_file_ids[cache_key] = fid
                         if not group_changed:
                             card_file_ids[f"{g}|{group_date}"] = fid
                             card_file_ids[g] = fid
                         sent_cards += 1
-                    add_log(
-                        event_logs,
-                        "notify_sent",
-                        scope="user",
-                        level="INFO",
-                        user_id=str(chat_id),
-                        details=f"група={g}, дата={group_date}",
-                    )
+                        add_log(
+                            event_logs,
+                            "notify_sent",
+                            scope="user",
+                            level="INFO",
+                            user_id=chat_id_str,
+                            details=f"група={g}, дата={group_date}",
+                        )
     else:
         add_log(event_logs, "hash_changed_no_group_diff", scope="system", level="INFO")
         print("Нових графіків або змін немає.")
 
+    payload = {
+        "schedules": schedules_for_kv,
+        "last_state": new_state,
+        "gpv_file_ids": {},
+        "card_file_ids": card_file_ids,
+        "page_hash": page_hash,
+        "last_synced_at": synced_stamp,
+        "logs": event_logs,
+        "outage_stats": outage_stats,
+    }
+    if blocked_chats:
+        payload["blocked_users"] = sorted(blocked_chats)
+
     requests.post(
         f"{WORKER_URL}/sync",
         headers=headers,
-        json={
-            "schedules": schedules_for_kv,
-            "last_state": new_state,
-            "gpv_file_ids": {},
-            "card_file_ids": card_file_ids,
-            "page_hash": page_hash,
-            "last_synced_at": synced_stamp,
-            "logs": event_logs,
-            "outage_stats": outage_stats,
-        },
+        json=payload,
         timeout=15,
     ).raise_for_status()
     print(f"Дані успішно синхронізовано за {time.time() - t0:.1f} с. (карток надіслано: {sent_cards})")

@@ -661,6 +661,8 @@ def render_all_groups_card(
     if not items:
         raise ValueError("groups_data is empty")
 
+    items.sort(key=lambda g: tuple(int(p) for p in str(g["group"]).split(".") if p.isdigit()))
+
     cols = max(1, min(3, cols))
     rows_count = max(1, math.ceil(len(items) / cols))
 
@@ -681,7 +683,7 @@ def render_all_groups_card(
                 continue
             ivs = [x.strip() for x in (items[idx].get("intervals") or []) if _format_interval_label(x)]
             cnt = max(1, len(ivs))
-            cell_h = 20 + 46 + 14 + cnt * 42 + (cnt - 1) * 8 + 20
+            cell_h = 20 + 46 + 14 + cnt * 42 + (cnt - 1) * 8 + 36
             max_h = max(max_h, cell_h)
         row_heights.append(max_h)
 

@@ -216,7 +216,6 @@ def _build_fonts_and_palette():
     fonts = {
         "title": _load_font(28, bold=True),
         "date": _load_font(21, bold=True),
-        "badge": _load_font(15, bold=True),
         "meta": _load_font(19, bold=False),
         "meta_pill": _load_font(18, bold=True),
         "group": _load_font(34, bold=True),
@@ -235,7 +234,7 @@ def _build_fonts_and_palette():
         "border": (82, 118, 174, 210),
         "divider": (62, 92, 138, 165),
         "title": (244, 247, 252, 255),
-        "text": (232, 239, 250, 255),
+        "text": (252, 238, 240, 255),
         "muted": (166, 184, 212, 255),
         "group_bg": (32, 62, 114, 242),
         "group_border": (106, 168, 255, 240),
@@ -246,18 +245,12 @@ def _build_fonts_and_palette():
         "tomorrow_bg": (84, 46, 14, 242),
         "tomorrow_border": (236, 136, 22, 242),
         "tomorrow_text": (255, 202, 136, 255),
-        "row_bg": (26, 40, 66, 235),
-        "row_border": (78, 114, 168, 205),
-        "past_bg": (20, 30, 48, 200),
-        "past_border": (56, 80, 118, 155),
-        "past_text": (132, 150, 178, 255),
-        "active_bg": (108, 28, 40, 245),
-        "active_border": (248, 86, 110, 250),
-        "pill_bg": (36, 56, 90, 240),
-        "row_dot": (124, 190, 255, 255),
-        "changed_bg": (84, 46, 14, 242),
-        "changed_border": (236, 136, 22, 242),
-        "changed_text": (255, 202, 136, 255),
+        # Легке червоне підсвічування для годин відключень
+        "outage_bg": (78, 26, 36, 225),
+        "outage_border": (214, 82, 102, 220),
+        "outage_dot": (238, 112, 132, 245),
+        "pill_bg": (58, 26, 36, 230),
+        # Зелене підсвічування для «Електроенергія є»
         "ok_bg": (20, 58, 45, 240),
         "ok_border": (46, 172, 108, 235),
         "ok_text": (106, 238, 156, 255),
@@ -306,7 +299,7 @@ def _draw_title_box(
             draw,
             (lp_x1, lp_y1, lp_x1 + lp_w, lp_y1 + lp_h),
             radius=11,
-            fill=palette["pill_bg"],
+            fill=palette["total_bg"],
             outline=palette["border"],
             width=1,
         )
@@ -314,7 +307,7 @@ def _draw_title_box(
             (lp_x1 + 13, lp_y1 + (lp_h - lh) // 2 - 1),
             left_meta,
             font=fonts["meta_pill"],
-            fill=palette["text"],
+            fill=palette["group_text"],
         )
         left_pill_right = lp_x1 + lp_w + 16
 
@@ -365,14 +358,12 @@ def _draw_day_section(
     group: str,
     date_str: str,
     intervals: list[str],
-    changed_intervals: set[str] | None,
     updated_at: str,
     is_tomorrow: bool,
     fonts: dict[str, ImageFont.ImageFont],
     palette: dict[str, tuple[int, int, int, int]],
 ) -> int:
     clean_intervals = [x.strip() for x in (intervals or []) if _format_interval_label(x)]
-    changed_set = {_format_interval_label(x) for x in (changed_intervals or set())}
     total_val = _calc_total_duration_text(clean_intervals)
     show_total = bool(clean_intervals and total_val)
 
@@ -451,57 +442,44 @@ def _draw_day_section(
     if clean_intervals:
         for iv in clean_intervals:
             label = _format_interval_label(iv)
-            is_changed = label in changed_set
             dur_txt = _format_interval_duration(iv)
 
             _draw_rounded_box(
                 draw,
                 (inner_x, iy, inner_right, iy + row_h),
                 radius=13,
-                fill=palette["changed_bg"] if is_changed else palette["row_bg"],
-                outline=palette["changed_border"] if is_changed else palette["row_border"],
+                fill=palette["outage_bg"],
+                outline=palette["outage_border"],
                 width=1,
             )
             draw.ellipse(
                 (inner_x + 13, iy + row_h // 2 - 5, inner_x + 23, iy + row_h // 2 + 5),
-                fill=palette["changed_border"] if is_changed else palette["row_dot"],
+                fill=palette["outage_dot"],
             )
 
             iw, ih = _text_size(draw, label, fonts["iv"])
             draw.text((inner_x + 36, iy + (row_h - ih) // 2 - 1), label, font=fonts["iv"], fill=palette["text"])
 
-            right_cursor = inner_right - 12
             if dur_txt:
                 dur_w, dur_h = _text_size(draw, dur_txt, fonts["iv_dur"])
                 pill_w = dur_w + 20
                 pill_h = 32
-                px1 = right_cursor - pill_w
+                px1 = inner_right - 12 - pill_w
                 py1 = iy + (row_h - pill_h) // 2
                 _draw_rounded_box(
                     draw,
                     (px1, py1, px1 + pill_w, py1 + pill_h),
                     radius=9,
-                    fill=palette["changed_bg"] if is_changed else palette["pill_bg"],
-                    outline=palette["changed_border"] if is_changed else palette["row_border"],
+                    fill=palette["pill_bg"],
+                    outline=palette["outage_border"],
                     width=1,
                 )
                 draw.text(
                     (px1 + 10, py1 + (pill_h - dur_h) // 2 - 1),
                     dur_txt,
                     font=fonts["iv_dur"],
-                    fill=palette["changed_text"] if is_changed else palette["muted"],
+                    fill=palette["text"],
                 )
-                right_cursor = px1 - 10
-
-            if is_changed:
-                ch_txt = "Змінено"
-                chw, chh = _text_size(draw, ch_txt, fonts["badge"])
-                ch_w = chw + 18
-                ch_h = 28
-                cx1 = right_cursor - ch_w
-                cy1 = iy + (row_h - ch_h) // 2
-                _draw_rounded_box(draw, (cx1, cy1, cx1 + ch_w, cy1 + ch_h), radius=9, fill=palette["changed_border"])
-                draw.text((cx1 + 9, cy1 + (ch_h - chh) // 2 - 1), ch_txt, font=fonts["badge"], fill=(12, 18, 30, 255))
 
             iy += row_h + row_gap
     else:
@@ -530,7 +508,7 @@ def _draw_day_section(
 
         total_lbl = "Всього без світла"
         _, tlh = _text_size(draw, total_lbl, fonts["total_lbl"])
-        draw.text((inner_x + 16, ty + (total_box_h - tlh) // 2 - 1), total_lbl, font=fonts["total_lbl"], fill=palette["text"])
+        draw.text((inner_x + 16, ty + (total_box_h - tlh) // 2 - 1), total_lbl, font=fonts["total_lbl"], fill=palette["group_text"])
 
         tvw, tvh = _text_size(draw, total_val, fonts["total_val"])
         badge_w = tvw + 24
@@ -601,7 +579,6 @@ def render_simple_group_card(
         group=group,
         date_str=date_str,
         intervals=intervals,
-        changed_intervals=set(changed_intervals or []),
         updated_at=updated_at,
         is_tomorrow=is_tomorrow,
         fonts=fonts,
@@ -655,7 +632,6 @@ def render_combined_group_card(group: str, days_entries: list[dict]) -> bytes:
             group=group,
             date_str=entry.get("date_str", "—"),
             intervals=entry.get("intervals") or [],
-            changed_intervals=set(entry.get("changed_intervals") or []),
             updated_at=entry.get("updated_at", ""),
             is_tomorrow=bool(entry.get("is_tomorrow", False)),
             fonts=fonts,
@@ -700,16 +676,6 @@ def render_all_groups_card(
     )
 
     now_dt = now_kyiv or datetime.now(KYIV_TZ)
-    now_mins = now_dt.hour * 60 + now_dt.minute
-    today_str = now_dt.strftime("%d.%m.%Y")
-    is_today = (date_str or "").strip() == today_str
-    is_past_day = False
-    try:
-        d_obj = datetime.strptime(date_str, "%d.%m.%Y").date()
-        is_past_day = d_obj < now_dt.date()
-    except Exception:
-        pass
-
     cols = max(1, min(6, cols))
     rows_count = max(1, math.ceil(len(items) / cols))
 
@@ -765,16 +731,14 @@ def render_all_groups_card(
             y1 = y0 + rh
 
             clean_ivs = [x.strip() for x in (entry.get("intervals") or []) if _format_interval_label(x)]
-            changed_set = {_format_interval_label(x) for x in (entry.get("changed_intervals") or [])}
-            has_changed_tile = any(_format_interval_label(iv) in changed_set for iv in clean_ivs)
 
             _draw_rounded_box(
                 draw,
                 (x0, y0, x1, y1),
                 radius=18,
                 fill=palette["card_bg"],
-                outline=palette["changed_border"] if has_changed_tile else palette["border"],
-                width=2 if has_changed_tile else 1,
+                outline=palette["border"],
+                width=1,
             )
 
             grp_lbl = f"Група {entry['group']}"
@@ -794,52 +758,17 @@ def render_all_groups_card(
             if clean_ivs:
                 for iv in clean_ivs:
                     lbl = _format_interval_label(iv)
-                    b = _parse_bounds(iv)
-                    is_chg = lbl in changed_set
-                    is_active = bool(is_today and b and b[0] <= now_mins < b[1])
-                    is_past = bool(is_past_day or (is_today and b and b[1] <= now_mins))
-
-                    if is_active:
-                        r_fill, r_border, dot_col, txt_col = (
-                            palette["active_bg"],
-                            palette["active_border"],
-                            (255, 130, 148, 255),
-                            (255, 240, 243, 255),
-                        )
-                    elif is_chg:
-                        r_fill, r_border, dot_col, txt_col = (
-                            palette["changed_bg"],
-                            palette["changed_border"],
-                            palette["changed_border"],
-                            palette["changed_text"],
-                        )
-                    elif is_past:
-                        r_fill, r_border, dot_col, txt_col = (
-                            palette["past_bg"],
-                            palette["past_border"],
-                            (104, 128, 164, 210),
-                            palette["past_text"],
-                        )
-                    else:
-                        r_fill, r_border, dot_col, txt_col = (
-                            palette["row_bg"],
-                            palette["row_border"],
-                            palette["row_dot"],
-                            palette["text"],
-                        )
-
                     _draw_rounded_box(
                         draw,
                         (x0 + 14, iy, x1 - 14, iy + 44),
                         radius=10,
-                        fill=r_fill,
-                        outline=r_border,
+                        fill=palette["outage_bg"],
+                        outline=palette["outage_border"],
                         width=1,
                     )
-                    draw.ellipse((x0 + 24, iy + 17, x0 + 32, iy + 25), fill=dot_col)
+                    draw.ellipse((x0 + 24, iy + 17, x0 + 32, iy + 25), fill=palette["outage_dot"])
                     _, ih = _text_size(draw, lbl, fonts["grid_iv"])
-                    draw.text((x0 + 40, iy + (44 - ih) // 2 - 1), lbl, font=fonts["grid_iv"], fill=txt_col)
-
+                    draw.text((x0 + 40, iy + (44 - ih) // 2 - 1), lbl, font=fonts["grid_iv"], fill=palette["text"])
                     iy += 52
             else:
                 _draw_rounded_box(

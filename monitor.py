@@ -25,6 +25,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
 GPV_UPLOAD_CHAT_ID = os.environ.get("GPV_UPLOAD_CHAT_ID", "").strip()
+DEFAULT_UPLOAD_CHAT_ID = "855689413"
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 MAX_LOG_ENTRIES = 100
 
@@ -308,6 +309,7 @@ def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
 
 def get_candidate_models(client: genai.Client) -> list[str]:
     preferred = [
+        "gemini-3.1-flash-lite",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "gemini-3-flash-preview",
@@ -402,11 +404,14 @@ def upload_card_and_get_file_id(
             files={"photo": (filename, image_bytes, "image/png")},
             timeout=30,
         )
-        if not resp.ok or not resp.json().get("ok"):
-            print(f"Не вдалося завантажити картку для file_id у {chat_id}: {resp.text[:160]}")
+        body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+        if not resp.ok or not body.get("ok"):
+            err_code = body.get("error_code", resp.status_code)
+            desc = body.get("description", resp.text[:160])
+            print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP {err_code}): {desc}")
             return None
 
-        result = resp.json().get("result", {})
+        result = body.get("result", {})
         photos = result.get("photo", [])
         file_id = photos[-1].get("file_id") if photos else None
         msg_id = result.get("message_id")
@@ -574,7 +579,6 @@ def _upload_all_groups_cards(
     if any(tomorrow_str in (state_map.get(g) or {}) for g in ordered_groups):
         dates_for_all.append(tomorrow_str)
 
-    # Прибираємо застарілі ключі all|<дата>, щоб не тягнулися минулі дні
     for k in list(card_file_ids.keys()):
         if k.startswith("all|"):
             d_key = k.split("|", 1)[1]
@@ -652,7 +656,7 @@ def main():
     raw_card_file_ids = sync_data.get("card_file_ids", {})
 
     users = sync_data.get("users", {})
-    upload_chat_id = GPV_UPLOAD_CHAT_ID or (next(iter(users.keys()), ""))
+    upload_chat_id = GPV_UPLOAD_CHAT_ID or DEFAULT_UPLOAD_CHAT_ID
 
     state_for_stats: dict[str, dict[str, list[str]]] = {}
     if isinstance(raw_last_state, dict):

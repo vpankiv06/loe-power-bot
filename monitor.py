@@ -179,9 +179,11 @@ def extract_time_only(raw_updated: str) -> str:
     return re.sub(r"^(?:останнє оновлення графіку\s+)?станом на\s+", "", cleaned, flags=re.I).strip()
 
 
-def format_day_block(day: DayOutages, label: str = "") -> str:
+def format_day_block(day: DayOutages, label: str = "", synced_stamp: str = "") -> str:
     prefix = f" ({label})" if label else ""
-    lines = [f"📅 {day.date}{prefix}"]
+    stamp = (synced_stamp or "").strip()
+    suffix = f" : станом на {stamp}" if stamp else ""
+    lines = [f"📅 {day.date}{prefix}{suffix}"]
     if day.outages:
         for interval in day.outages:
             lines.append(f"  • {interval.strip()}")
@@ -249,6 +251,7 @@ def format_full_group_message(
     days: list[DayOutages],
     today_str: str,
     tomorrow_str: str,
+    synced_stamp: str = "",
 ) -> str:
     sorted_days = sorted(days, key=lambda d: datetime.strptime(d.date, "%d.%m.%Y"))
     day_blocks = []
@@ -258,7 +261,7 @@ def format_full_group_message(
             label = "сьогодні"
         elif d.date == tomorrow_str:
             label = "завтра"
-        day_blocks.append(format_day_block(d, label))
+        day_blocks.append(format_day_block(d, label, synced_stamp=synced_stamp))
 
     joined_days = "\n\n".join(day_blocks)
     return f"💡 Графік відключень: група {group}\n\n{joined_days}"
@@ -740,12 +743,10 @@ def main():
 
         sorted_valid_days = sorted(valid_days, key=lambda x: datetime.strptime(x.date, "%d.%m.%Y"))
         card_date_by_group[g] = sorted_valid_days[-1].date
-        last_upd = extract_time_only(sorted_valid_days[-1].updated_at)
-        card_updated_by_group[g] = last_upd or synced_stamp
+        card_updated_by_group[g] = synced_stamp
 
         for d in sorted_valid_days:
-            t_day = extract_time_only(d.updated_at)
-            card_updated_by_group_date[(g, d.date)] = t_day or synced_stamp
+            card_updated_by_group_date[(g, d.date)] = synced_stamp
 
         prev_group_days = last_state.get(g, {})
         curr_group_days = dict(prev_group_days)
@@ -769,7 +770,7 @@ def main():
                     else f"📅 Опубліковано графік на {d.date}{day_tag} — група {g}"
                 )
                 group_events.append(
-                    f"{title}\n⚡ Вимкнення: {format_intervals_inline(curr_intervals)}"
+                    f"{title} : станом на {synced_stamp}\n⚡ Вимкнення: {format_intervals_inline(curr_intervals)}"
                 )
             elif prev_group_days[d.date] != curr_intervals:
                 old_intervals = prev_group_days[d.date]
@@ -777,7 +778,7 @@ def main():
                     set(curr_intervals) - set(old_intervals)
                 )
                 group_events.append(
-                    f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag}\n"
+                    f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag} : станом на {synced_stamp}\n"
                     f"❌ Було: {format_intervals_inline(old_intervals)}\n"
                     f"✅ Стало: {format_intervals_inline(curr_intervals)}"
                 )
@@ -785,7 +786,13 @@ def main():
                 changed_intervals_by_group_date[(g, d.date)] = []
 
         new_state[g] = curr_group_days
-        schedules_for_kv[g] = format_full_group_message(g, valid_days, today_str, tomorrow_str)
+        schedules_for_kv[g] = format_full_group_message(
+            g,
+            valid_days,
+            today_str,
+            tomorrow_str,
+            synced_stamp=synced_stamp,
+        )
 
         if group_events:
             live_line = format_live_status(g, curr_group_days, now_kyiv)
@@ -810,19 +817,17 @@ def main():
                 g_days.keys(),
                 key=lambda s: datetime.strptime(s, "%d.%m.%Y"),
             )
-            default_upd = card_updated_by_group.get(g, synced_stamp)
             combined_entries: list[dict] = []
 
             for d_str in sorted_d_strs:
                 is_tmr = d_str == tomorrow_str
                 d_intervals = g_days.get(d_str, [])
-                d_upd = card_updated_by_group_date.get((g, d_str), default_upd)
                 d_changed = changed_intervals_by_group_date.get((g, d_str), [])
                 combined_entries.append(
                     {
                         "date_str": d_str,
                         "intervals": d_intervals,
-                        "updated_at": d_upd,
+                        "updated_at": synced_stamp,
                         "is_tomorrow": is_tmr,
                         "changed_intervals": d_changed,
                     }
@@ -832,7 +837,7 @@ def main():
                         group=g,
                         date_str=d_str,
                         intervals=d_intervals,
-                        updated_at=d_upd,
+                        updated_at=synced_stamp,
                         is_tomorrow=is_tmr,
                         changed_intervals=d_changed,
                     )
@@ -891,7 +896,7 @@ def main():
                         all_png = render_all_groups_card(
                             groups_data=all_groups_payload,
                             date_str=d_str,
-                            updated_at="",
+                            updated_at=synced_stamp,
                         )
                         all_fid = upload_full_gpv_and_get_file_id(
                             chat_id=upload_chat_id,
@@ -926,10 +931,7 @@ def main():
                     group_date = card_date_by_group.get(g, today_str)
                     is_tmr = group_date == tomorrow_str
                     group_intervals = new_state.get(g, {}).get(group_date, [])
-                    group_upd = card_updated_by_group_date.get(
-                        (g, group_date),
-                        card_updated_by_group.get(g, synced_stamp),
-                    )
+                    group_upd = synced_stamp
                     group_changed = changed_intervals_by_group_date.get((g, group_date), [])
                     chg_hash = hashlib.sha256(",".join(sorted(group_changed)).encode("utf-8")).hexdigest()[:8]
                     cache_key = f"{g}:{'tmr' if is_tmr else 'tdy'}:{group_date}:{chg_hash}"
@@ -950,7 +952,7 @@ def main():
                         updated_at=group_upd,
                         is_tomorrow=is_tmr,
                         changed_intervals=group_changed,
-                        caption=f"🖼️ Група {g} · дата {group_date}",
+                        caption=f"🖼️ Група {g} · дата {group_date} · станом на {synced_stamp}",
                         cached_file_id=pre_fid,
                     )
                     if fid:

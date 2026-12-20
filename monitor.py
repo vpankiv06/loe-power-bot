@@ -566,6 +566,64 @@ def send_simple_group_card(
         return cached_file_id
 
 
+def _upload_all_groups_cards(
+    upload_chat_id: str,
+    state_map: dict[str, dict[str, list[str]]],
+    changed_intervals_by_group_date: dict[tuple[str, str], list[str]],
+    card_file_ids: dict[str, str],
+    today_str: str,
+    tomorrow_str: str,
+    synced_stamp: str,
+    force_dates: set[str] | None = None,
+) -> None:
+    if render_all_groups_card is None or not upload_chat_id or not state_map:
+        return
+
+    sorted_groups = sorted(
+        state_map.keys(),
+        key=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit()),
+    )
+    dates_for_all = [today_str]
+    if any(tomorrow_str in (state_map.get(g) or {}) for g in sorted_groups):
+        dates_for_all.append(tomorrow_str)
+
+    for d_str in dates_for_all:
+        if force_dates is not None and d_str not in force_dates:
+            continue
+        all_groups_payload = []
+        for g in sorted_groups:
+            g_days = state_map.get(g) or {}
+            if d_str not in g_days:
+                continue
+            all_groups_payload.append(
+                {
+                    "group": g,
+                    "intervals": g_days.get(d_str, []),
+                    "changed_intervals": changed_intervals_by_group_date.get((g, d_str), []),
+                }
+            )
+        if not all_groups_payload:
+            continue
+        try:
+            all_png = render_all_groups_card(
+                groups_data=all_groups_payload,
+                date_str=d_str,
+                updated_at=synced_stamp,
+            )
+            all_fid = upload_full_gpv_and_get_file_id(
+                chat_id=upload_chat_id,
+                image_bytes=all_png,
+                filename=f"card_all_{d_str.replace('.', '_')}.png",
+                caption=f"Card ALL {d_str}",
+                delete_after=True,
+            )
+            if all_fid:
+                card_file_ids[f"all|{d_str}"] = all_fid
+                print(f"Завантажено загальну картку all|{d_str}")
+        except Exception as e:
+            print(f"Не вдалося згенерувати/завантажити загальну картку ({d_str}): {str(e)[:120]}")
+
+
 def main():
     t0 = time.time()
     print("1. Швидка перевірка сторінки Львівобленерго...")
@@ -588,6 +646,9 @@ def main():
     raw_last_state = sync_data.get("last_state", {})
     raw_outage_stats = sync_data.get("outage_stats", {})
     raw_card_file_ids = sync_data.get("card_file_ids", {})
+
+    users = sync_data.get("users", {})
+    upload_chat_id = GPV_UPLOAD_CHAT_ID or (next(iter(users.keys()), ""))
 
     state_for_stats: dict[str, dict[str, list[str]]] = {}
     if isinstance(raw_last_state, dict):
@@ -617,6 +678,50 @@ def main():
 
     prev_hash = sync_data.get("page_hash", "")
     if prev_hash and prev_hash == page_hash:
+        card_file_ids_check = raw_card_file_ids if isinstance(raw_card_file_ids, dict) else {}
+        expected_dates = {today_str}
+        if any(
+            isinstance(v, dict) and tomorrow_str in v
+            for v in state_for_stats.values()
+        ):
+            expected_dates.add(tomorrow_str)
+
+        missing_all_dates = {
+            d_str for d_str in expected_dates
+            if not (isinstance(card_file_ids_check.get(f"all|{d_str}"), str) and card_file_ids_check.get(f"all|{d_str}").strip())
+        }
+
+        if missing_all_dates and upload_chat_id and state_for_stats:
+            print(f"Хеш не змінився, але відсутні загальні картки для: {', '.join(sorted(missing_all_dates))}. Догенеровуємо...")
+            updated_card_ids = {
+                k: v.strip() for k, v in card_file_ids_check.items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+            _upload_all_groups_cards(
+                upload_chat_id=upload_chat_id,
+                state_map=state_for_stats,
+                changed_intervals_by_group_date={},
+                card_file_ids=updated_card_ids,
+                today_str=today_str,
+                tomorrow_str=tomorrow_str,
+                synced_stamp=synced_stamp,
+                force_dates=missing_all_dates,
+            )
+            add_log(event_logs, "backfill_all_cards", scope="system", level="INFO", details=f"dates={','.join(sorted(missing_all_dates))}")
+            requests.post(
+                f"{WORKER_URL}/sync",
+                headers=headers,
+                json={
+                    "card_file_ids": updated_card_ids,
+                    "last_synced_at": synced_stamp,
+                    "logs": event_logs,
+                    "outage_stats": outage_stats,
+                },
+                timeout=15,
+            ).raise_for_status()
+            print(f"Догенерацію загальних карток завершено за {time.time() - t0:.1f} с.")
+            return
+
         add_log(event_logs, "no_change", scope="system", level="INFO", details=f"hash={page_hash[:10]}")
         requests.post(
             f"{WORKER_URL}/sync",
@@ -663,7 +768,6 @@ def main():
         print("Не вдалося отримати дані графіків зі сторінки.")
         return
 
-    users = sync_data.get("users", {})
     raw_gpv_file_ids = sync_data.get("gpv_file_ids", {})
 
     last_state: dict[str, dict[str, list[str]]] = {}
@@ -700,7 +804,6 @@ def main():
                 continue
     present_dates.sort(key=lambda s: datetime.strptime(s, "%d.%m.%Y"))
 
-    upload_chat_id = GPV_UPLOAD_CHAT_ID or (next(iter(users.keys()), ""))
     if upload_chat_id and raw_gpv_bytes_list and present_dates:
         date_to_bytes: dict[str, bytes] = {}
         if len(present_dates) == 1:
@@ -869,46 +972,16 @@ def main():
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити об'єднану картку для групи {g}: {str(e)[:120]}")
 
-        if render_all_groups_card is not None and new_state:
-            sorted_groups = sorted(
-                new_state.keys(),
-                key=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit()),
-            )
-            dates_for_all = [today_str]
-            if any(tomorrow_str in (new_state.get(g) or {}) for g in sorted_groups):
-                dates_for_all.append(tomorrow_str)
-
-            for d_str in dates_for_all:
-                all_groups_payload = []
-                for g in sorted_groups:
-                    g_days = new_state.get(g) or {}
-                    if d_str not in g_days:
-                        continue
-                    all_groups_payload.append(
-                        {
-                            "group": g,
-                            "intervals": g_days.get(d_str, []),
-                            "changed_intervals": changed_intervals_by_group_date.get((g, d_str), []),
-                        }
-                    )
-                if all_groups_payload:
-                    try:
-                        all_png = render_all_groups_card(
-                            groups_data=all_groups_payload,
-                            date_str=d_str,
-                            updated_at=synced_stamp,
-                        )
-                        all_fid = upload_full_gpv_and_get_file_id(
-                            chat_id=upload_chat_id,
-                            image_bytes=all_png,
-                            filename=f"card_all_{d_str.replace('.', '_')}.png",
-                            caption=f"Card ALL {d_str}",
-                            delete_after=True,
-                        )
-                        if all_fid:
-                            card_file_ids[f"all|{d_str}"] = all_fid
-                    except Exception as e:
-                        print(f"Не вдалося згенерувати/завантажити загальну картку ({d_str}): {str(e)[:120]}")
+        _upload_all_groups_cards(
+            upload_chat_id=upload_chat_id,
+            state_map=new_state,
+            changed_intervals_by_group_date=changed_intervals_by_group_date,
+            card_file_ids=card_file_ids,
+            today_str=today_str,
+            tomorrow_str=tomorrow_str,
+            synced_stamp=synced_stamp,
+            force_dates=None,
+        )
 
     session_file_ids: dict[str, str] = {}
     sent_cards = 0

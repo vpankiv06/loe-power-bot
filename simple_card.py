@@ -422,8 +422,7 @@ def _draw_day_section(
         )
         draw.text((bx + 9, by + (badge_h - bh) // 2 - 1), badge_txt, font=fonts["badge"], fill=palette["tomorrow_text"])
 
-    upd_clean = (updated_at or "").strip()
-    meta_txt = f"Оновлено: {upd_clean}" if upd_clean else "Актуальний графік"
+    meta_txt = "Актуальний графік"
     draw.text((inner_x, hy + grp_box_h + 6), meta_txt, font=fonts["meta"], fill=palette["muted"])
 
     line_y = card_top + card_pad_y + header_block_h + 6
@@ -687,7 +686,7 @@ def render_all_groups_card(
     overlay = Image.new("RGBA", (width, total_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    meta_right = f"{date_str}" + (f" · {updated_at}" if updated_at else "")
+    meta_right = f"{date_str}"
     cur_y = _draw_title_box(
         draw,
         width=width,

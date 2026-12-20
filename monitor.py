@@ -346,19 +346,8 @@ def get_candidate_models(client: genai.Client) -> list[str]:
         "gemini-3-flash-preview",
     ]
     blocked_tokens = (
-        "image",
-        "imagen",
-        "audio",
-        "tts",
-        "embedding",
-        "veo",
-        "lyria",
-        "robotics",
-        "computer-use",
-        "gemma",
-        "omni",
-        "2.0",
-        "1.5",
+        "image", "imagen", "audio", "tts", "embedding", "veo", "lyria",
+        "robotics", "computer-use", "gemma", "omni", "2.0", "1.5",
     )
     candidates = list(preferred)
     try:
@@ -575,8 +564,17 @@ def _upload_all_groups_cards(
     tomorrow_str: str,
     synced_stamp: str,
     force_dates: set[str] | None = None,
+    event_logs: list[dict] | None = None,
 ) -> None:
     if render_all_groups_card is None or not upload_chat_id or not state_map:
+        if event_logs is not None:
+            add_log(
+                event_logs,
+                "all_card_skip",
+                scope="system",
+                level="WARN",
+                details=f"renderer={render_all_groups_card is not None}, chat={bool(upload_chat_id)}, state={bool(state_map)}",
+            )
         return
 
     sorted_groups = sorted(
@@ -620,8 +618,13 @@ def _upload_all_groups_cards(
             if all_fid:
                 card_file_ids[f"all|{d_str}"] = all_fid
                 print(f"Завантажено загальну картку all|{d_str}")
+            elif event_logs is not None:
+                add_log(event_logs, "all_card_upload_fail", scope="system", level="ERROR", details=f"date={d_str}")
         except Exception as e:
-            print(f"Не вдалося згенерувати/завантажити загальну картку ({d_str}): {str(e)[:120]}")
+            err = str(e)[:120]
+            print(f"Не вдалося згенерувати/завантажити загальну картку ({d_str}): {err}")
+            if event_logs is not None:
+                add_log(event_logs, "all_card_render_fail", scope="system", level="ERROR", details=f"date={d_str}, err={err}")
 
 
 def main():
@@ -706,6 +709,7 @@ def main():
                 tomorrow_str=tomorrow_str,
                 synced_stamp=synced_stamp,
                 force_dates=missing_all_dates,
+                event_logs=event_logs,
             )
             add_log(event_logs, "backfill_all_cards", scope="system", level="INFO", details=f"dates={','.join(sorted(missing_all_dates))}")
             requests.post(
@@ -981,6 +985,7 @@ def main():
             tomorrow_str=tomorrow_str,
             synced_stamp=synced_stamp,
             force_dates=None,
+            event_logs=event_logs,
         )
 
     session_file_ids: dict[str, str] = {}

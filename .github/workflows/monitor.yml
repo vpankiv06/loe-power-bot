@@ -1,9 +1,11 @@
 name: LOE Power Schedule Monitor
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: loe-power-monitor
+  cancel-in-progress: false
 
 jobs:
   check-schedule:

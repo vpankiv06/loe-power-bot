@@ -181,9 +181,7 @@ def extract_time_only(raw_updated: str) -> str:
 
 def format_day_block(day: DayOutages, label: str = "") -> str:
     prefix = f" ({label})" if label else ""
-    t_only = extract_time_only(day.updated_at)
-    upd = f" · оновлено о {t_only}" if t_only else ""
-    lines = [f"📅 {day.date}{prefix}{upd}"]
+    lines = [f"📅 {day.date}{prefix}"]
     if day.outages:
         for interval in day.outages:
             lines.append(f"  • {interval.strip()}")
@@ -586,6 +584,7 @@ def main():
 
     raw_last_state = sync_data.get("last_state", {})
     raw_outage_stats = sync_data.get("outage_stats", {})
+    raw_card_file_ids = sync_data.get("card_file_ids", {})
 
     state_for_stats: dict[str, dict[str, list[str]]] = {}
     if isinstance(raw_last_state, dict):
@@ -762,10 +761,6 @@ def main():
             elif d.date == tomorrow_str:
                 day_tag = " (завтра)"
 
-            t_only = extract_time_only(d.updated_at)
-            upd_line = f"\nоновлено о {t_only}" if t_only else ""
-            upd_inline = f" · оновлено о {t_only}" if t_only else ""
-
             if d.date not in prev_group_days:
                 changed_intervals_by_group_date[(g, d.date)] = []
                 title = (
@@ -774,7 +769,7 @@ def main():
                     else f"📅 Опубліковано графік на {d.date}{day_tag} — група {g}"
                 )
                 group_events.append(
-                    f"{title}{upd_line}\n⚡ Вимкнення: {format_intervals_inline(curr_intervals)}"
+                    f"{title}\n⚡ Вимкнення: {format_intervals_inline(curr_intervals)}"
                 )
             elif prev_group_days[d.date] != curr_intervals:
                 old_intervals = prev_group_days[d.date]
@@ -782,7 +777,7 @@ def main():
                     set(curr_intervals) - set(old_intervals)
                 )
                 group_events.append(
-                    f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag}{upd_inline}\n"
+                    f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag}\n"
                     f"❌ Було: {format_intervals_inline(old_intervals)}\n"
                     f"✅ Стало: {format_intervals_inline(curr_intervals)}"
                 )
@@ -800,6 +795,11 @@ def main():
     outage_stats = update_outage_stats(outage_stats, new_state, today_date)
 
     card_file_ids: dict[str, str] = {}
+    if isinstance(raw_card_file_ids, dict):
+        for k, v in raw_card_file_ids.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                card_file_ids[k] = v.strip()
+
     if upload_chat_id:
         for g in sorted(new_state.keys()):
             g_days = new_state.get(g, {})
@@ -865,34 +865,45 @@ def main():
                     print(f"Не вдалося згенерувати/завантажити об'єднану картку для групи {g}: {str(e)[:120]}")
 
         if render_all_groups_card is not None and new_state:
-            all_groups_payload = []
-            for g in sorted(new_state.keys(), key=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit())):
-                ivs = new_state.get(g, {}).get(today_str, [])
-                all_groups_payload.append(
-                    {
-                        "group": g,
-                        "intervals": ivs,
-                        "changed_intervals": changed_intervals_by_group_date.get((g, today_str), []),
-                    }
-                )
-            if all_groups_payload:
-                try:
-                    all_png = render_all_groups_card(
-                        groups_data=all_groups_payload,
-                        date_str=today_str,
-                        updated_at=synced_stamp,
+            sorted_groups = sorted(
+                new_state.keys(),
+                key=lambda s: tuple(int(p) for p in s.split(".") if p.isdigit()),
+            )
+            dates_for_all = [today_str]
+            if any(tomorrow_str in (new_state.get(g) or {}) for g in sorted_groups):
+                dates_for_all.append(tomorrow_str)
+
+            for d_str in dates_for_all:
+                all_groups_payload = []
+                for g in sorted_groups:
+                    g_days = new_state.get(g) or {}
+                    if d_str not in g_days:
+                        continue
+                    all_groups_payload.append(
+                        {
+                            "group": g,
+                            "intervals": g_days.get(d_str, []),
+                            "changed_intervals": changed_intervals_by_group_date.get((g, d_str), []),
+                        }
                     )
-                    all_fid = upload_full_gpv_and_get_file_id(
-                        chat_id=upload_chat_id,
-                        image_bytes=all_png,
-                        filename=f"card_all_{today_str.replace('.', '_')}.png",
-                        caption=f"Card ALL {today_str}",
-                        delete_after=True,
-                    )
-                    if all_fid:
-                        card_file_ids[f"all|{today_str}"] = all_fid
-                except Exception as e:
-                    print(f"Не вдалося згенерувати/завантажити загальну картку: {str(e)[:120]}")
+                if all_groups_payload:
+                    try:
+                        all_png = render_all_groups_card(
+                            groups_data=all_groups_payload,
+                            date_str=d_str,
+                            updated_at="",
+                        )
+                        all_fid = upload_full_gpv_and_get_file_id(
+                            chat_id=upload_chat_id,
+                            image_bytes=all_png,
+                            filename=f"card_all_{d_str.replace('.', '_')}.png",
+                            caption=f"Card ALL {d_str}",
+                            delete_after=True,
+                        )
+                        if all_fid:
+                            card_file_ids[f"all|{d_str}"] = all_fid
+                    except Exception as e:
+                        print(f"Не вдалося згенерувати/завантажити загальну картку ({d_str}): {str(e)[:120]}")
 
     session_file_ids: dict[str, str] = {}
     sent_cards = 0
@@ -939,7 +950,7 @@ def main():
                         updated_at=group_upd,
                         is_tomorrow=is_tmr,
                         changed_intervals=group_changed,
-                        caption=f"🖼️ Група {g} · дата {group_date} ({synced_stamp})",
+                        caption=f"🖼️ Група {g} · дата {group_date}",
                         cached_file_id=pre_fid,
                     )
                     if fid:

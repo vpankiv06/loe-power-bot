@@ -30,4 +30,5 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
+          GPV_UPLOAD_CHAT_ID: ${{ secrets.GPV_UPLOAD_CHAT_ID }}
         run: python monitor.py

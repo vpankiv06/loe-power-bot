@@ -42,7 +42,10 @@ HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 GROUP_LINE_RE = re.compile(r"^\s*група\s+([1-6]\.[12])\b\.?\s*(.*)$", re.IGNORECASE)
-INTERVAL_RE = re.compile(r"(\d{1,2}:\d{2})\s*[–\-—]\s*(\d{1,2}:\d{2})")
+INTERVAL_RE = re.compile(
+    r"(?:з\s*)?(\d{1,2}:\d{2})\s*(?:[–\-—]|до)\s*(\d{1,2}:\d{2})",
+    re.IGNORECASE,
+)
 UPDATED_AT_RE = re.compile(r"інформація\s+станом\s+на\s+(\d{1,2}:\d{2})", re.IGNORECASE)
 
 
@@ -132,11 +135,17 @@ def _safe_json(resp: requests.Response) -> dict:
         return {}
 
 
+def _normalize_hhmm(raw: str) -> str:
+    h, m = map(int, raw.strip().split(":"))
+    return f"{h:02d}:{m:02d}"
+
+
 def parse_interval_bounds(iv: str) -> tuple[int, int, str, str] | None:
-    m = re.match(r"^(\d{1,2}):(\d{2})\s*[–\-—]\s*(\d{1,2}):(\d{2})", iv.strip())
+    m = INTERVAL_RE.match(iv.strip())
     if not m:
         return None
-    sh, sm, eh, em = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    sh, sm = map(int, m.group(1).split(":"))
+    eh, em = map(int, m.group(2).split(":"))
     start_min = sh * 60 + sm
     end_min = eh * 60 + em
     if end_min == 0 and start_min > 0:
@@ -329,8 +338,7 @@ def _build_schedules_hash(page_text: str) -> str:
                 grp = gm.group(1)
                 rest = gm.group(2).strip()
                 ivs = [
-                    f"{int(m.group(1).split(':')[0]):02d}:{int(m.group(1).split(':')[1]):02d} – "
-                    f"{int(m.group(2).split(':')[0]):02d}:{int(m.group(2).split(':')[1]):02d}"
+                    f"{_normalize_hhmm(m.group(1))} – {_normalize_hhmm(m.group(2))}"
                     for m in INTERVAL_RE.finditer(rest)
                 ]
                 sec_lines.append(f"{grp}:{','.join(ivs) if ivs else rest.lower()}")
@@ -407,15 +415,16 @@ def analyze_all_groups(text: str, images: list | None = None) -> FullScheduleAna
 
             intervals: list[str] = []
             for iv_m in INTERVAL_RE.finditer(rest):
-                sh, sm = map(int, iv_m.group(1).split(":"))
-                eh, em = map(int, iv_m.group(2).split(":"))
-                iv_norm = f"{sh:02d}:{sm:02d} – {eh:02d}:{em:02d}"
+                iv_norm = f"{_normalize_hhmm(iv_m.group(1))} – {_normalize_hhmm(iv_m.group(2))}"
                 if iv_norm not in intervals:
                     intervals.append(iv_norm)
 
-            if intervals or any(
-                tok in rest_low
-                for tok in ("електроенергія є", "відключень немає", "без відключень")
+            if intervals or (
+                "електроенергії немає" not in rest_low
+                and any(
+                    tok in rest_low
+                    for tok in ("електроенергія є", "відключень немає", "без відключень")
+                )
             ):
                 parsed_by_group[grp][date_str] = DayOutages(
                     date=date_str,

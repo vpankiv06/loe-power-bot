@@ -25,6 +25,9 @@ DEFAULT_UPLOAD_CHAT_ID = "855689413"
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 MAX_LOG_ENTRIES = 100
 
+UPLOAD_SLEEP_SEC = 2.2
+UPLOAD_MAX_RETRIES_429 = 2
+
 ALL_GROUPS_ORDER = [
     "1.1", "1.2",
     "2.1", "2.2",
@@ -444,64 +447,90 @@ def upload_card_and_get_file_id(
     caption: str = "",
     delete_after: bool = True,
     rate_limit_state: dict | None = None,
+    max_retries_429: int = UPLOAD_MAX_RETRIES_429,
 ) -> str | None:
-    now_ts = time.time()
-    if rate_limit_state is not None:
-        retry_until = float(rate_limit_state.get("retry_until", 0) or 0)
-        if now_ts < retry_until:
-            return "RATE_LIMITED"
-
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
-    try:
-        data = {"chat_id": str(chat_id), "disable_notification": "true"}
-        if caption:
-            data["caption"] = caption[:1024]
-        resp = requests.post(
-            url,
-            data=data,
-            files={"photo": (filename, image_bytes, "image/png")},
-            timeout=30,
-        )
-        body = _safe_json(resp)
-        if _is_telegram_blocked_response(resp, body):
-            print(f"Чат {chat_id} заблокував бота (403) — пропускаємо upload без повторів.")
-            return None
 
-        err_code = body.get("error_code", resp.status_code)
-        if resp.status_code == 429 or err_code == 429:
-            retry_after = _extract_retry_after(resp, body)
+    for attempt in range(max_retries_429 + 1):
+        now_ts = time.time()
+        if rate_limit_state is not None:
+            retry_until = float(rate_limit_state.get("retry_until", 0) or 0)
+            if now_ts < retry_until:
+                wait_sec = retry_until - now_ts
+                if wait_sec <= 45 and attempt < max_retries_429:
+                    print(f"Очікування FloodWait {wait_sec:.1f} с перед заливкою {filename}...")
+                    time.sleep(wait_sec + 0.5)
+                else:
+                    return "RATE_LIMITED"
+
+        try:
+            data = {"chat_id": str(chat_id), "disable_notification": "true"}
+            if caption:
+                data["caption"] = caption[:1024]
+            resp = requests.post(
+                url,
+                data=data,
+                files={"photo": (filename, image_bytes, "image/png")},
+                timeout=30,
+            )
+            body = _safe_json(resp)
+            if _is_telegram_blocked_response(resp, body):
+                print(f"Чат {chat_id} заблокував бота (403) — пропускаємо upload без повторів.")
+                return None
+
+            err_code = body.get("error_code", resp.status_code)
+            if resp.status_code == 429 or err_code == 429:
+                retry_after = _extract_retry_after(resp, body)
+                if rate_limit_state is not None:
+                    rate_limit_state["retry_until"] = time.time() + retry_after
+                    rate_limit_state["last_retry_after"] = retry_after
+
+                if attempt < max_retries_429 and retry_after <= 45:
+                    sleep_sec = retry_after + 1.5
+                    print(
+                        f"HTTP 429 при заливці {filename} у {chat_id}: "
+                        f"пауза {sleep_sec:.1f} с (спроба {attempt + 1}/{max_retries_429})..."
+                    )
+                    time.sleep(sleep_sec)
+                    continue
+
+                print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP 429): retry after {retry_after}s")
+                return "RATE_LIMITED"
+
+            if not resp.ok or not body.get("ok"):
+                desc = body.get("description", resp.text[:160])
+                print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP {err_code}): {desc}")
+                return None
+
+            result = body.get("result", {})
+            photos = result.get("photo", [])
+            file_id = photos[-1].get("file_id") if photos else None
+            msg_id = result.get("message_id")
+
+            if delete_after and msg_id:
+                try:
+                    requests.post(
+                        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessage",
+                        json={"chat_id": str(chat_id), "message_id": msg_id},
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
+
             if rate_limit_state is not None:
-                rate_limit_state["retry_until"] = time.time() + retry_after
-                rate_limit_state["last_retry_after"] = retry_after
-            print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP 429): retry after {retry_after}s")
-            return "RATE_LIMITED"
+                rate_limit_state["retry_until"] = 0.0
 
-        if not resp.ok or not body.get("ok"):
-            desc = body.get("description", resp.text[:160])
-            print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP {err_code}): {desc}")
+            if file_id:
+                time.sleep(UPLOAD_SLEEP_SEC)
+            return file_id
+        except Exception as e:
+            print(f"Виняток при отриманні file_id для картки: {str(e)[:160]}")
+            if attempt < max_retries_429:
+                time.sleep(2.0)
+                continue
             return None
 
-        result = body.get("result", {})
-        photos = result.get("photo", [])
-        file_id = photos[-1].get("file_id") if photos else None
-        msg_id = result.get("message_id")
-
-        if delete_after and msg_id:
-            try:
-                requests.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteMessage",
-                    json={"chat_id": str(chat_id), "message_id": msg_id},
-                    timeout=10,
-                )
-            except Exception:
-                pass
-
-        if file_id:
-            time.sleep(1.2)
-        return file_id
-    except Exception as e:
-        print(f"Виняток при отриманні file_id для картки: {str(e)[:160]}")
-        return None
+    return "RATE_LIMITED"
 
 
 def _render_simple_card_safe(
@@ -638,7 +667,7 @@ def _upload_all_groups_cards(
     force_dates: set[str] | None = None,
     event_logs: list[dict] | None = None,
     rate_limit_state: dict | None = None,
-) -> None:
+) -> int:
     if render_all_groups_card is None or not upload_chat_id or not state_map:
         if event_logs is not None:
             add_log(
@@ -648,7 +677,7 @@ def _upload_all_groups_cards(
                 level="WARN",
                 details=f"renderer={render_all_groups_card is not None}, chat={bool(upload_chat_id)}, state={bool(state_map)}",
             )
-        return
+        return 0
 
     ordered_groups = [g for g in ALL_GROUPS_ORDER if g in state_map] + sorted(
         g for g in state_map.keys() if g not in ALL_GROUPS_ORDER
@@ -665,6 +694,7 @@ def _upload_all_groups_cards(
                 del card_file_ids[k]
 
     time_stamp = now_kyiv.strftime("%H:%M")
+    uploaded = 0
 
     for d_str in dates_for_all:
         if force_dates is not None and d_str not in force_dates:
@@ -706,6 +736,7 @@ def _upload_all_groups_cards(
                 break
             if all_fid:
                 card_file_ids[f"all|{d_str}"] = all_fid
+                uploaded += 1
                 print(f"Завантажено загальну картку all|{d_str}")
             elif event_logs is not None:
                 add_log(event_logs, "all_card_upload_fail", scope="system", level="ERROR", details=f"date={d_str}")
@@ -714,6 +745,8 @@ def _upload_all_groups_cards(
             print(f"Не вдалося згенерувати/завантажити загальну картку ({d_str}): {err}")
             if event_logs is not None:
                 add_log(event_logs, "all_card_render_fail", scope="system", level="ERROR", details=f"date={d_str}, err={err}")
+
+    return uploaded
 
 
 def main():
@@ -981,12 +1014,31 @@ def main():
             if isinstance(k, str) and isinstance(v, str) and v.strip():
                 card_file_ids[k] = v.strip()
 
+    uploaded_cards = 0
     upload_rate_limited = time.time() < float(rate_limit_state.get("retry_until", 0) or 0)
     if upload_chat_id and upload_rate_limited:
         rem = int(rate_limit_state["retry_until"] - time.time())
-        print(f"Активний FloodWait на upload_chat_id ({rem} с) — пропускаємо заливку карток.")
-    elif upload_chat_id:
-        for g in sorted(new_state.keys()):
+        if rem <= 45:
+            print(f"Короткий FloodWait ({rem} с) — чекаємо і продовжуємо заливку.")
+            time.sleep(rem + 0.5)
+            rate_limit_state["retry_until"] = 0.0
+            upload_rate_limited = False
+        else:
+            print(f"Активний FloodWait на upload_chat_id ({rem} с) — пропускаємо заливку карток.")
+
+    if upload_chat_id and not upload_rate_limited:
+        subscribed_groups = set()
+        if isinstance(users, dict):
+            for u_info in users.values():
+                if isinstance(u_info, dict) and isinstance(u_info.get("groups"), list):
+                    subscribed_groups.update(str(x) for x in u_info["groups"])
+
+        ordered_groups_for_upload = sorted(
+            new_state.keys(),
+            key=lambda grp: (0 if grp in subscribed_groups else 1, grp),
+        )
+
+        for g in ordered_groups_for_upload:
             if upload_rate_limited:
                 break
             g_days = new_state.get(g, {})
@@ -1035,11 +1087,18 @@ def main():
                     )
                     if fid == "RATE_LIMITED":
                         upload_rate_limited = True
-                        add_log(event_logs, "upload_rate_limited", scope="system", level="WARN", details=f"group={g}, date={d_str}")
+                        add_log(
+                            event_logs,
+                            "upload_rate_limited",
+                            scope="system",
+                            level="WARN",
+                            details=f"group={g}, date={d_str}, uploaded={uploaded_cards}",
+                        )
                         break
                     if fid:
                         card_file_ids[day_key] = fid
                         card_file_ids[g] = fid
+                        uploaded_cards += 1
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити картку для групи {g} ({d_str}): {str(e)[:120]}")
 
@@ -1060,10 +1119,17 @@ def main():
                     )
                     if comb_fid == "RATE_LIMITED":
                         upload_rate_limited = True
-                        add_log(event_logs, "upload_rate_limited", scope="system", level="WARN", details=f"group={g}, both")
+                        add_log(
+                            event_logs,
+                            "upload_rate_limited",
+                            scope="system",
+                            level="WARN",
+                            details=f"group={g}, both, uploaded={uploaded_cards}",
+                        )
                         break
                     if comb_fid:
                         card_file_ids[both_key] = comb_fid
+                        uploaded_cards += 1
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити об'єднану картку для групи {g}: {str(e)[:120]}")
 
@@ -1077,7 +1143,7 @@ def main():
                 }
             )
             if force_all_dates is None or force_all_dates:
-                _upload_all_groups_cards(
+                uploaded_cards += _upload_all_groups_cards(
                     upload_chat_id=upload_chat_id,
                     state_map=new_state,
                     changed_intervals_by_group_date=changed_intervals_by_group_date,
@@ -1188,6 +1254,7 @@ def main():
         "last_synced_at": synced_stamp,
         "logs": event_logs,
         "outage_stats": outage_stats,
+        "force_schedules": bool(force_render),
     }
     if rate_limit_state["retry_until"] > time.time():
         payload["upload_retry_until"] = rate_limit_state["retry_until"]
@@ -1200,7 +1267,10 @@ def main():
         json=payload,
         timeout=15,
     ).raise_for_status()
-    print(f"Дані успішно синхронізовано за {time.time() - t0:.1f} с. (карток надіслано: {sent_cards})")
+    print(
+        f"Дані успішно синхронізовано за {time.time() - t0:.1f} с. "
+        f"(карток завантажено: {uploaded_cards}, пушів надіслано: {sent_cards})"
+    )
 
 
 if __name__ == "__main__":

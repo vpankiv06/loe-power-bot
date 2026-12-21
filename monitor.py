@@ -348,14 +348,16 @@ def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
 
 def get_candidate_models(client: genai.Client) -> list[str]:
     preferred = [
+        "gemini-3.5-flash",
         "gemini-3.1-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
     ]
     blocked_tokens = (
         "image", "imagen", "audio", "tts", "embedding", "veo", "lyria",
-        "robotics", "computer-use", "gemma", "omni", "2.0", "1.5",
+        "robotics", "computer-use", "gemma", "omni", "2.0", "1.5", "2.5", "preview",
     )
     candidates = list(preferred)
     try:
@@ -420,7 +422,10 @@ def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
                     or "RESOURCE_EXHAUSTED" in err_str
                 ):
                     break
-                time.sleep(3)
+                if "503" in err_str or "UNAVAILABLE" in err_str:
+                    time.sleep(2 + attempt * 3)
+                    continue
+                time.sleep(1.5)
 
     raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
 
@@ -1180,4 +1185,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    

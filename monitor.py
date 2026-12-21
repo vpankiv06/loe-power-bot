@@ -1,5 +1,4 @@
 import hashlib
-import io
 import os
 import re
 import time
@@ -370,10 +369,6 @@ def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
 
 
 def analyze_all_groups(text: str, images: list | None = None) -> FullScheduleAnalysis:
-    """
-    Парсить 1 або 2+ графіки погодинних відключень напряму з тексту сторінки ЛОЕ
-    (без виклику Gemini). Розрізняє дати за заголовком 'Графік погодинних відключень на DD.MM.YYYY'.
-    """
     raw_text = text or ""
     headers = list(HEADER_RE.finditer(raw_text))
     if not headers:
@@ -740,6 +735,7 @@ def main():
     tomorrow_str = (today_date + timedelta(days=1)).strftime("%d.%m.%Y")
     synced_stamp = now_kyiv.strftime("%d.%m.%Y %H:%M")
 
+    force_render = bool(sync_data.get("force_render"))
     raw_last_state = sync_data.get("last_state", {})
     raw_outage_stats = sync_data.get("outage_stats", {})
     raw_card_file_ids = sync_data.get("card_file_ids", {})
@@ -778,7 +774,9 @@ def main():
         raise
 
     prev_hash = sync_data.get("page_hash", "")
-    if prev_hash and prev_hash == page_hash:
+    hash_matches = bool(prev_hash and prev_hash == page_hash)
+
+    if hash_matches and not force_render:
         card_file_ids_check = raw_card_file_ids if isinstance(raw_card_file_ids, dict) else {}
         expected_dates = {today_str}
         if any(
@@ -847,7 +845,12 @@ def main():
         print(f"Сторінка не змінилася (хеш збігається). Завершено за {time.time() - t0:.1f} с.")
         return
 
-    print("2. Виявлено зміни на сторінці! Розпізнаємо графіки...")
+    if force_render:
+        print("2. Увімкнено force_render — перегенеровуємо картки...")
+        add_log(event_logs, "force_render_start", scope="system", level="INFO", details=f"hash={page_hash[:10]}")
+    else:
+        print("2. Виявлено зміни на сторінці! Розпізнаємо графіки...")
+
     try:
         analysis = analyze_all_groups(text, images)
     except Exception as e:
@@ -932,7 +935,8 @@ def main():
 
             if d.date not in prev_group_days:
                 changed_intervals_by_group_date[(g, d.date)] = []
-                groups_with_real_changes.add(g)
+                if not force_render:
+                    groups_with_real_changes.add(g)
                 title = (
                     f"📅 З'явився графік на завтра ({d.date}) — група {g}"
                     if d.date == tomorrow_str
@@ -964,7 +968,7 @@ def main():
             synced_stamp=synced_stamp,
         )
 
-        if group_events:
+        if group_events and not force_render:
             live_line = format_live_status(g, curr_group_days, now_kyiv)
             joined_events = "\n\n━━━━━━━━━━━━━━\n\n".join(group_events)
             notifications_by_group[g] = [f"{joined_events}\n\n━━━━━━━━━━━━━━\n\n{live_line}"]
@@ -994,7 +998,7 @@ def main():
                 key=lambda s: datetime.strptime(s, "%d.%m.%Y"),
             )
             combined_entries: list[dict] = []
-            group_changed_any = g in groups_with_real_changes
+            group_changed_any = force_render or (g in groups_with_real_changes)
 
             for d_str in sorted_d_strs:
                 is_tmr = d_str == tomorrow_str
@@ -1066,7 +1070,7 @@ def main():
         if not upload_rate_limited:
             force_all_dates = (
                 None
-                if groups_with_real_changes
+                if (force_render or groups_with_real_changes)
                 else {
                     d_str for d_str in ({today_str} | ({tomorrow_str} if any(tomorrow_str in v for v in new_state.values()) else set()))
                     if not card_file_ids.get(f"all|{d_str}")
@@ -1168,8 +1172,12 @@ def main():
                             details=f"група={g}, дата={group_date}",
                         )
     else:
-        add_log(event_logs, "hash_changed_no_group_diff", scope="system", level="INFO")
-        print("Нових графіків або змін немає.")
+        if force_render:
+            add_log(event_logs, "force_render_done", scope="system", level="INFO", details=f"cards={len(card_file_ids)}")
+            print("Перерендер карток завершено (без пуш-розсилки).")
+        else:
+            add_log(event_logs, "hash_changed_no_group_diff", scope="system", level="INFO")
+            print("Нових графіків або змін немає.")
 
     payload = {
         "schedules": schedules_for_kv,

@@ -9,8 +9,6 @@ import requests
 from PIL import Image
 from pydantic import BaseModel, Field
 from playwright.sync_api import sync_playwright
-from google import genai
-from google.genai import types
 
 from simple_card import render_combined_group_card, render_simple_group_card
 
@@ -21,7 +19,6 @@ except ImportError:
 
 LOE_URL = "https://poweron.loe.lviv.ua/"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
 GPV_UPLOAD_CHAT_ID = os.environ.get("GPV_UPLOAD_CHAT_ID", "").strip()
@@ -38,6 +35,14 @@ ALL_GROUPS_ORDER = [
     "6.1", "6.2",
 ]
 
+HEADER_RE = re.compile(
+    r"графік\s+погодинних\s+відключень\s+на\s+(\d{2}\.\d{2}\.\d{4})",
+    re.IGNORECASE,
+)
+GROUP_LINE_RE = re.compile(r"^\s*група\s+([1-6]\.[12])\b\.?\s*(.*)$", re.IGNORECASE)
+INTERVAL_RE = re.compile(r"(\d{1,2}:\d{2})\s*[–\-—]\s*(\d{1,2}:\d{2})")
+UPDATED_AT_RE = re.compile(r"інформація\s+станом\s+на\s+(\d{1,2}:\d{2})", re.IGNORECASE)
+
 
 class LogEntry(BaseModel):
     ts: str
@@ -49,19 +54,19 @@ class LogEntry(BaseModel):
 
 
 class DayOutages(BaseModel):
-    date: str = Field(description="Дата графіка у форматі ДД.ММ.РРРР, наприклад '28.11.2026'")
-    updated_at: str = Field(description="Час оновлення на сайті для цього графіка, наприклад '19:03' або 'станом на 19:03', або порожній рядок")
-    outages: list[str] = Field(description="Список інтервалів відключень у форматі '11:00 – 15:30'. Якщо відключень немає — []")
+    date: str = Field(description="Дата графіка у форматі ДД.ММ.РРРР, наприклад '21.12.2026'")
+    updated_at: str = Field(default="", description="Час оновлення на сайті для цього графіка")
+    outages: list[str] = Field(default_factory=list, description="Інтервали у форматі '11:00 – 15:30'")
 
 
 class GroupSchedule(BaseModel):
-    group: str = Field(description="Номер черги: 1.1, 1.2, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2")
-    days: list[DayOutages] = Field(description="Усі дні на сторінці для цієї черги (сьогодні та, якщо вже опубліковано, завтра)")
+    group: str
+    days: list[DayOutages] = Field(default_factory=list)
 
 
 class FullScheduleAnalysis(BaseModel):
-    has_data: bool = Field(description="True, якщо вдалося знайти графіки відключень на сторінці")
-    groups: list[GroupSchedule] = Field(description="Список усіх 12 підгруп від 1.1 до 6.2")
+    has_data: bool
+    groups: list[GroupSchedule] = Field(default_factory=list)
 
 
 def add_log(
@@ -300,6 +305,39 @@ def format_full_group_message(
     return f"💡 Графік відключень: група {group}\n\n{joined_days}"
 
 
+def _build_schedules_hash(page_text: str) -> str:
+    """Рахує хеш лише по секціях графіків, щоб ігнорувати динамічні мітки часу поза графіками."""
+    headers = list(HEADER_RE.finditer(page_text or ""))
+    if not headers:
+        return hashlib.sha256((page_text or "").encode("utf-8")).hexdigest()
+
+    parts = []
+    for i, h in enumerate(headers):
+        date_str = h.group(1)
+        start = h.end()
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(page_text)
+        section = page_text[start:end]
+        sec_lines = [f"HEADER:{date_str}"]
+        for raw_ln in section.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.lower().startswith("інформація станом на"):
+                continue
+            gm = GROUP_LINE_RE.match(ln)
+            if gm:
+                grp = gm.group(1)
+                rest = gm.group(2).strip()
+                ivs = [
+                    f"{int(m.group(1).split(':')[0]):02d}:{int(m.group(1).split(':')[1]):02d} – "
+                    f"{int(m.group(2).split(':')[0]):02d}:{int(m.group(2).split(':')[1]):02d}"
+                    for m in INTERVAL_RE.finditer(rest)
+                ]
+                sec_lines.append(f"{grp}:{','.join(ivs) if ivs else rest.lower()}")
+        parts.append("\n".join(sec_lines))
+
+    normalized = "\n---\n".join(parts)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 def _scrape_once() -> tuple[str, list[Image.Image], str]:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -312,25 +350,10 @@ def _scrape_once() -> tuple[str, list[Image.Image], str]:
         page.wait_for_timeout(1500)
 
         page_text = page.inner_text("body").strip()
-        hasher = hashlib.sha256()
-        hasher.update(page_text.encode("utf-8"))
-
-        images = []
-        img_elements = page.query_selector_all("img")
-        for img in img_elements:
-            box = img.bounding_box()
-            if box and box["width"] > 350 and box["height"] > 200:
-                png_bytes = img.screenshot()
-                hasher.update(png_bytes)
-                images.append(Image.open(io.BytesIO(png_bytes)))
-
-        if not images:
-            full_png = page.screenshot(full_page=True)
-            hasher.update(full_png)
-            images.append(Image.open(io.BytesIO(full_png)))
+        page_hash = _build_schedules_hash(page_text)
 
         browser.close()
-        return page_text, images, hasher.hexdigest()
+        return page_text, [], page_hash
 
 
 def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
@@ -346,88 +369,77 @@ def scrape_loe_page(retries: int = 2) -> tuple[str, list[Image.Image], str]:
     raise RuntimeError(f"Не вдалося завантажити {LOE_URL}: {last_err}")
 
 
-def get_candidate_models(client: genai.Client) -> list[str]:
-    preferred = [
-        "gemini-3.5-flash",
-        "gemini-3.1-flash-lite",
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3.7-flash",
-        "gemini-3.8-flash",
-    ]
-    blocked_tokens = (
-        "image", "imagen", "audio", "tts", "embedding", "veo", "lyria",
-        "robotics", "computer-use", "gemma", "omni", "2.0", "1.5", "2.5", "preview",
-    )
-    candidates = list(preferred)
-    try:
-        for m in client.models.list():
-            name = (m.name or "").replace("models/", "")
-            actions = getattr(m, "supported_actions", []) or []
-            low = name.lower()
-            if (
-                name.startswith("gemini-")
-                and "flash" in low
-                and not any(tok in low for tok in blocked_tokens)
-                and (not actions or "generateContent" in actions)
-                and name not in candidates
+def analyze_all_groups(text: str, images: list | None = None) -> FullScheduleAnalysis:
+    """
+    Парсить 1 або 2+ графіки погодинних відключень напряму з тексту сторінки ЛОЕ
+    (без виклику Gemini). Розрізняє дати за заголовком 'Графік погодинних відключень на DD.MM.YYYY'.
+    """
+    raw_text = text or ""
+    headers = list(HEADER_RE.finditer(raw_text))
+    if not headers:
+        return FullScheduleAnalysis(has_data=False, groups=[])
+
+    parsed_by_group: dict[str, dict[str, DayOutages]] = {g: {} for g in ALL_GROUPS_ORDER}
+    found_any = False
+
+    for i, h in enumerate(headers):
+        date_str = h.group(1)
+        start = h.end()
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(raw_text)
+        section_text = raw_text[start:end]
+
+        updated_match = UPDATED_AT_RE.search(section_text)
+        updated_at = updated_match.group(1) if updated_match else ""
+
+        for raw_ln in section_text.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.lower().startswith("інформація станом на"):
+                continue
+
+            gm = GROUP_LINE_RE.match(ln)
+            if not gm:
+                continue
+
+            grp = gm.group(1)
+            if grp not in parsed_by_group:
+                continue
+
+            rest = gm.group(2).strip()
+            rest_low = rest.lower()
+
+            intervals: list[str] = []
+            for iv_m in INTERVAL_RE.finditer(rest):
+                sh, sm = map(int, iv_m.group(1).split(":"))
+                eh, em = map(int, iv_m.group(2).split(":"))
+                iv_norm = f"{sh:02d}:{sm:02d} – {eh:02d}:{em:02d}"
+                if iv_norm not in intervals:
+                    intervals.append(iv_norm)
+
+            if intervals or any(
+                tok in rest_low
+                for tok in ("електроенергія є", "відключень немає", "без відключень")
             ):
-                candidates.append(name)
-    except Exception:
-        pass
-    return candidates
-
-
-def analyze_all_groups(text: str, images: list) -> FullScheduleAnalysis:
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = (
-        "Ти — парсер графіків погодинних відключень електроенергії Львівобленерго (poweron.loe.lviv.ua). "
-        "На сторінці може бути один графік (на сьогодні) або два графіки одночасно (на сьогодні та на завтра). "
-        "Проаналізуй увесь текст зі сторінки та всі зображення графіків. "
-        "Для кожної з 12 підгруп (1.1, 1.2, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 5.1, 5.2, 6.1, 6.2) "
-        "витягни окремий запис у список `days` для КОЖНОЇ дати, представленої на сторінці. "
-        "Правила: "
-        "1) Дата `date` суворо у форматі ДД.ММ.РРРР (наприклад, '28.11.2026'). "
-        "2) У `updated_at` запиши час оновлення саме цього графіка (наприклад, '19:03'). "
-        "3) У `outages` запиши часові інтервали відключень у форматі 'ГГ:ХХ – ГГ:ХХ', відсортовані за часом."
-    )
-    contents: list = [prompt, f"Текст зі сторінки:\n{text[:15000]}"]
-    contents.extend(images)
-
-    models_to_try = get_candidate_models(client)
-    last_error = None
-
-    for model_name in models_to_try:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=FullScheduleAnalysis,
-                        temperature=0.1,
-                    ),
+                parsed_by_group[grp][date_str] = DayOutages(
+                    date=date_str,
+                    updated_at=updated_at,
+                    outages=sorted(intervals),
                 )
-                print(f"Успішно розпізнано через {model_name}")
-                return FullScheduleAnalysis.model_validate_json(response.text)
-            except Exception as e:
-                last_error = e
-                err_str = str(e)
-                print(f"Модель {model_name} (спроба {attempt + 1}) помилка: {err_str[:140]}")
-                if (
-                    "404" in err_str
-                    or "NOT_FOUND" in err_str
-                    or "429" in err_str
-                    or "RESOURCE_EXHAUSTED" in err_str
-                ):
-                    break
-                if "503" in err_str or "UNAVAILABLE" in err_str:
-                    time.sleep(2 + attempt * 3)
-                    continue
-                time.sleep(1.5)
+                found_any = True
 
-    raise RuntimeError(f"Усі моделі Gemini тимчасово недоступні: {last_error}")
+    if not found_any:
+        return FullScheduleAnalysis(has_data=False, groups=[])
+
+    groups_out = [
+        GroupSchedule(
+            group=g,
+            days=sorted(
+                parsed_by_group[g].values(),
+                key=lambda d: datetime.strptime(d.date, "%d.%m.%Y"),
+            ),
+        )
+        for g in ALL_GROUPS_ORDER
+    ]
+    return FullScheduleAnalysis(has_data=True, groups=groups_out)
 
 
 def upload_card_and_get_file_id(
@@ -699,7 +711,7 @@ def _upload_all_groups_cards(
                 break
             if all_fid:
                 card_file_ids[f"all|{d_str}"] = all_fid
-                print(f"Завантажено нашу загальну картку all|{d_str}")
+                print(f"Завантажено загальну картку all|{d_str}")
             elif event_logs is not None:
                 add_log(event_logs, "all_card_upload_fail", scope="system", level="ERROR", details=f"date={d_str}")
         except Exception as e:

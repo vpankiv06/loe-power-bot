@@ -99,6 +99,24 @@ def _is_telegram_blocked_response(resp: requests.Response, body: dict | None = N
     return "bot was blocked by the user" in text_low or "user is deactivated" in text_low
 
 
+def _extract_retry_after(resp: requests.Response, body: dict | None = None) -> int:
+    if isinstance(body, dict):
+        params = body.get("parameters")
+        if isinstance(params, dict) and params.get("retry_after") is not None:
+            try:
+                return max(1, int(params["retry_after"]))
+            except Exception:
+                pass
+    hdr = resp.headers.get("Retry-After")
+    if hdr:
+        try:
+            return max(1, int(float(hdr)))
+        except Exception:
+            pass
+    m = re.search(r"retry after\s+(\d+)", (resp.text or "").lower())
+    return max(1, int(m.group(1))) if m else 60
+
+
 def _safe_json(resp: requests.Response) -> dict:
     try:
         data = resp.json()
@@ -413,7 +431,14 @@ def upload_card_and_get_file_id(
     filename: str,
     caption: str = "",
     delete_after: bool = True,
+    rate_limit_state: dict | None = None,
 ) -> str | None:
+    now_ts = time.time()
+    if rate_limit_state is not None:
+        retry_until = float(rate_limit_state.get("retry_until", 0) or 0)
+        if now_ts < retry_until:
+            return "RATE_LIMITED"
+
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
     try:
         data = {"chat_id": str(chat_id), "disable_notification": "true"}
@@ -429,8 +454,17 @@ def upload_card_and_get_file_id(
         if _is_telegram_blocked_response(resp, body):
             print(f"Чат {chat_id} заблокував бота (403) — пропускаємо upload без повторів.")
             return None
+
+        err_code = body.get("error_code", resp.status_code)
+        if resp.status_code == 429 or err_code == 429:
+            retry_after = _extract_retry_after(resp, body)
+            if rate_limit_state is not None:
+                rate_limit_state["retry_until"] = time.time() + retry_after
+                rate_limit_state["last_retry_after"] = retry_after
+            print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP 429): retry after {retry_after}s")
+            return "RATE_LIMITED"
+
         if not resp.ok or not body.get("ok"):
-            err_code = body.get("error_code", resp.status_code)
             desc = body.get("description", resp.text[:160])
             print(f"Не вдалося завантажити картку для file_id у {chat_id} (HTTP {err_code}): {desc}")
             return None
@@ -450,6 +484,8 @@ def upload_card_and_get_file_id(
             except Exception:
                 pass
 
+        if file_id:
+            time.sleep(1.2)
         return file_id
     except Exception as e:
         print(f"Виняток при отриманні file_id для картки: {str(e)[:160]}")
@@ -589,6 +625,7 @@ def _upload_all_groups_cards(
     now_kyiv: datetime,
     force_dates: set[str] | None = None,
     event_logs: list[dict] | None = None,
+    rate_limit_state: dict | None = None,
 ) -> None:
     if render_all_groups_card is None or not upload_chat_id or not state_map:
         if event_logs is not None:
@@ -649,7 +686,12 @@ def _upload_all_groups_cards(
                 filename=f"card_all_{d_str.replace('.', '_')}.png",
                 caption=f"Card ALL {d_str}",
                 delete_after=True,
+                rate_limit_state=rate_limit_state,
             )
+            if all_fid == "RATE_LIMITED":
+                if event_logs is not None:
+                    add_log(event_logs, "all_card_rate_limited", scope="system", level="WARN", details=f"date={d_str}")
+                break
             if all_fid:
                 card_file_ids[f"all|{d_str}"] = all_fid
                 print(f"Завантажено нашу загальну картку all|{d_str}")
@@ -684,6 +726,10 @@ def main():
     raw_last_state = sync_data.get("last_state", {})
     raw_outage_stats = sync_data.get("outage_stats", {})
     raw_card_file_ids = sync_data.get("card_file_ids", {})
+    rate_limit_state = {
+        "retry_until": float(sync_data.get("upload_retry_until", 0) or 0),
+        "last_retry_after": 0,
+    }
 
     users = sync_data.get("users", {})
     upload_chat_id = GPV_UPLOAD_CHAT_ID or DEFAULT_UPLOAD_CHAT_ID
@@ -730,37 +776,45 @@ def main():
         }
 
         if missing_all_dates and upload_chat_id and state_for_stats:
-            print(f"Хеш не змінився, але відсутні загальні картки для: {', '.join(sorted(missing_all_dates))}. Догенеровуємо...")
-            updated_card_ids = {
-                k: v.strip() for k, v in card_file_ids_check.items()
-                if isinstance(k, str) and isinstance(v, str) and v.strip()
-            }
-            _upload_all_groups_cards(
-                upload_chat_id=upload_chat_id,
-                state_map=state_for_stats,
-                changed_intervals_by_group_date={},
-                card_file_ids=updated_card_ids,
-                today_str=today_str,
-                tomorrow_str=tomorrow_str,
-                now_kyiv=now_kyiv,
-                force_dates=missing_all_dates,
-                event_logs=event_logs,
-            )
-            add_log(event_logs, "backfill_all_cards", scope="system", level="INFO", details=f"dates={','.join(sorted(missing_all_dates))}")
-            requests.post(
-                f"{WORKER_URL}/sync",
-                headers=headers,
-                json={
+            if time.time() < float(rate_limit_state.get("retry_until", 0) or 0):
+                rem = int(rate_limit_state["retry_until"] - time.time())
+                print(f"Активний FloodWait на upload_chat_id ({rem} с) — пропускаємо догенерацію карток.")
+            else:
+                print(f"Хеш не змінився, але відсутні загальні картки для: {', '.join(sorted(missing_all_dates))}. Догенеровуємо...")
+                updated_card_ids = {
+                    k: v.strip() for k, v in card_file_ids_check.items()
+                    if isinstance(k, str) and isinstance(v, str) and v.strip()
+                }
+                _upload_all_groups_cards(
+                    upload_chat_id=upload_chat_id,
+                    state_map=state_for_stats,
+                    changed_intervals_by_group_date={},
+                    card_file_ids=updated_card_ids,
+                    today_str=today_str,
+                    tomorrow_str=tomorrow_str,
+                    now_kyiv=now_kyiv,
+                    force_dates=missing_all_dates,
+                    event_logs=event_logs,
+                    rate_limit_state=rate_limit_state,
+                )
+                add_log(event_logs, "backfill_all_cards", scope="system", level="INFO", details=f"dates={','.join(sorted(missing_all_dates))}")
+                post_payload = {
                     "gpv_file_ids": {},
                     "card_file_ids": updated_card_ids,
                     "last_synced_at": synced_stamp,
                     "logs": event_logs,
                     "outage_stats": outage_stats,
-                },
-                timeout=15,
-            ).raise_for_status()
-            print(f"Догенерацію загальних карток завершено за {time.time() - t0:.1f} с.")
-            return
+                }
+                if rate_limit_state["retry_until"] > time.time():
+                    post_payload["upload_retry_until"] = rate_limit_state["retry_until"]
+                requests.post(
+                    f"{WORKER_URL}/sync",
+                    headers=headers,
+                    json=post_payload,
+                    timeout=15,
+                ).raise_for_status()
+                print(f"Догенерацію загальних карток завершено за {time.time() - t0:.1f} с.")
+                return
 
         add_log(event_logs, "no_change", scope="system", level="INFO", details=f"hash={page_hash[:10]}")
         requests.post(
@@ -827,6 +881,7 @@ def main():
     notifications_by_group: dict[str, list[str]] = {}
     card_date_by_group: dict[str, str] = {}
     changed_intervals_by_group_date: dict[tuple[str, str], list[str]] = {}
+    groups_with_real_changes: set[str] = set()
 
     for item in analysis.groups:
         g = item.group
@@ -860,6 +915,7 @@ def main():
 
             if d.date not in prev_group_days:
                 changed_intervals_by_group_date[(g, d.date)] = []
+                groups_with_real_changes.add(g)
                 title = (
                     f"📅 З'явився графік на завтра ({d.date}) — група {g}"
                     if d.date == tomorrow_str
@@ -873,6 +929,7 @@ def main():
                 changed_intervals_by_group_date[(g, d.date)] = sorted(
                     set(curr_intervals) - set(old_intervals)
                 )
+                groups_with_real_changes.add(g)
                 group_events.append(
                     f"🔄 Зміна графіка вимкнень у групі {g} на {d.date}{day_tag} : станом на {synced_stamp}\n"
                     f"❌ Було: {format_intervals_inline(old_intervals)}\n"
@@ -903,8 +960,14 @@ def main():
             if isinstance(k, str) and isinstance(v, str) and v.strip():
                 card_file_ids[k] = v.strip()
 
-    if upload_chat_id:
+    upload_rate_limited = time.time() < float(rate_limit_state.get("retry_until", 0) or 0)
+    if upload_chat_id and upload_rate_limited:
+        rem = int(rate_limit_state["retry_until"] - time.time())
+        print(f"Активний FloodWait на upload_chat_id ({rem} с) — пропускаємо заливку карток.")
+    elif upload_chat_id:
         for g in sorted(new_state.keys()):
+            if upload_rate_limited:
+                break
             g_days = new_state.get(g, {})
             if not isinstance(g_days, dict) or not g_days:
                 continue
@@ -914,6 +977,7 @@ def main():
                 key=lambda s: datetime.strptime(s, "%d.%m.%Y"),
             )
             combined_entries: list[dict] = []
+            group_changed_any = g in groups_with_real_changes
 
             for d_str in sorted_d_strs:
                 is_tmr = d_str == tomorrow_str
@@ -928,6 +992,9 @@ def main():
                         "changed_intervals": d_changed,
                     }
                 )
+                day_key = f"{g}|{d_str}"
+                if not group_changed_any and card_file_ids.get(day_key):
+                    continue
                 try:
                     card_png = _render_simple_card_safe(
                         group=g,
@@ -943,14 +1010,23 @@ def main():
                         filename=f"card_{g.replace('.', '_')}_{d_str.replace('.', '_')}.png",
                         caption=f"Card {g} {d_str}",
                         delete_after=True,
+                        rate_limit_state=rate_limit_state,
                     )
+                    if fid == "RATE_LIMITED":
+                        upload_rate_limited = True
+                        add_log(event_logs, "upload_rate_limited", scope="system", level="WARN", details=f"group={g}, date={d_str}")
+                        break
                     if fid:
-                        card_file_ids[f"{g}|{d_str}"] = fid
+                        card_file_ids[day_key] = fid
                         card_file_ids[g] = fid
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити картку для групи {g} ({d_str}): {str(e)[:120]}")
 
-            if combined_entries:
+            if upload_rate_limited:
+                break
+
+            both_key = f"{g}|both"
+            if combined_entries and (group_changed_any or not card_file_ids.get(both_key)):
                 try:
                     combined_png = _render_combined_card_safe(group=g, days_entries=combined_entries)
                     comb_fid = upload_card_and_get_file_id(
@@ -959,23 +1035,39 @@ def main():
                         filename=f"card_{g.replace('.', '_')}_both.png",
                         caption=f"Card {g} combined",
                         delete_after=True,
+                        rate_limit_state=rate_limit_state,
                     )
+                    if comb_fid == "RATE_LIMITED":
+                        upload_rate_limited = True
+                        add_log(event_logs, "upload_rate_limited", scope="system", level="WARN", details=f"group={g}, both")
+                        break
                     if comb_fid:
-                        card_file_ids[f"{g}|both"] = comb_fid
+                        card_file_ids[both_key] = comb_fid
                 except Exception as e:
                     print(f"Не вдалося згенерувати/завантажити об'єднану картку для групи {g}: {str(e)[:120]}")
 
-        _upload_all_groups_cards(
-            upload_chat_id=upload_chat_id,
-            state_map=new_state,
-            changed_intervals_by_group_date=changed_intervals_by_group_date,
-            card_file_ids=card_file_ids,
-            today_str=today_str,
-            tomorrow_str=tomorrow_str,
-            now_kyiv=now_kyiv,
-            force_dates=None,
-            event_logs=event_logs,
-        )
+        if not upload_rate_limited:
+            force_all_dates = (
+                None
+                if groups_with_real_changes
+                else {
+                    d_str for d_str in ({today_str} | ({tomorrow_str} if any(tomorrow_str in v for v in new_state.values()) else set()))
+                    if not card_file_ids.get(f"all|{d_str}")
+                }
+            )
+            if force_all_dates is None or force_all_dates:
+                _upload_all_groups_cards(
+                    upload_chat_id=upload_chat_id,
+                    state_map=new_state,
+                    changed_intervals_by_group_date=changed_intervals_by_group_date,
+                    card_file_ids=card_file_ids,
+                    today_str=today_str,
+                    tomorrow_str=tomorrow_str,
+                    now_kyiv=now_kyiv,
+                    force_dates=force_all_dates,
+                    event_logs=event_logs,
+                    rate_limit_state=rate_limit_state,
+                )
 
     session_file_ids: dict[str, str] = {}
     blocked_chats: set[str] = set()
@@ -1072,6 +1164,8 @@ def main():
         "logs": event_logs,
         "outage_stats": outage_stats,
     }
+    if rate_limit_state["retry_until"] > time.time():
+        payload["upload_retry_until"] = rate_limit_state["retry_until"]
     if blocked_chats:
         payload["blocked_users"] = sorted(blocked_chats)
 
@@ -1086,3 +1180,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
